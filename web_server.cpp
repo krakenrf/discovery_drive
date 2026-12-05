@@ -17,6 +17,7 @@
  */
  
 #include "web_server.h"
+#include "emc_test.h"  // EMC_TEST_BUILD
 
 // Rounding helpers — control JSON precision without String heap allocations
 static inline float r2(float v) { return roundf(v * 100.0f) / 100.0f; }
@@ -142,6 +143,7 @@ void WebServerManager::setupSystemControlRoutes() {
         ESP.restart();
     });
 
+#if EMC_TEST_BUILD
     // Deliberately not exposed in the UI — EMC test labs enter test mode by
     // visiting this URL directly in a browser (hence HTTP_ANY, not just POST)
     server->on("/enterEmcMode", HTTP_ANY, [this]() {
@@ -151,6 +153,15 @@ void WebServerManager::setupSystemControlRoutes() {
         delay(1000);
         ESP.restart();
     });
+#else
+    // Standard firmware: the EMC test mode is only in the EMC test build
+    // (EMC_TEST_BUILD in emc_test.h)
+    server->on("/enterEmcMode", HTTP_ANY, [this]() {
+        server->send(404, "text/plain",
+                     "EMC test mode is not included in this firmware. It needs the EMC test build "
+                     "(EMC_TEST_BUILD set to 1 in emc_test.h).");
+    });
+#endif
 
     server->on("/resetEEPROM", HTTP_POST, [this]() {
         String htmlResponse = createRestartResponse("Restarting", "Restarting...");
@@ -901,6 +912,9 @@ void WebServerManager::setupAPIRoutes() {
         doc["rotctl_client_ip"] = rotctlWifi.getRotctlClientIP();
         doc["bssid"] = wifiManager.getCurrentBSSID();
         doc["wifi_channel"] = wifiManager.getCurrentWiFiChannel();
+        doc["wifi_mode"] = wifiManager.getWiFiModeString();
+        doc["ap_fallback"] = wifiManager.isApFallbackActive();
+        doc["ap_ssid"] = wifiManager.isApActive() ? wifiManager.getApSsid() : "";
 
         // Slow-changing status flags
         doc["extendedElEnabled"] = msc.isExtendedElEnabled() ? "ON" : "OFF";
@@ -988,7 +1002,9 @@ void WebServerManager::setupAPIRoutes() {
         doc["http_port"] = preferences.getInt("http_port", 80);
         doc["rotctl_port"] = preferences.getInt("rotctl_port", 4533);
         doc["hostname"] = preferences.getString("hostname", "discoverydrive");
-        doc["wifissid"] = preferences.getString("wifi_ssid", "discoverydish_HOTSPOT");
+        // getString returns "" (not the default) when hotspot mode saved an empty SSID
+        String savedSsid = preferences.getString("wifi_ssid", "");
+        doc["wifissid"] = savedSsid.length() != 0 ? savedSsid : String(wifiManager.getApSsid());
         doc["wifiChanLock"] = preferences.getInt("wifi_chan_lock", 0);
 
         // Authentication (NVS reads)

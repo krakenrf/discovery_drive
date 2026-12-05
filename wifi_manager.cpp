@@ -27,6 +27,14 @@ WiFiManager* WiFiManager::_instance = nullptr;
 // Constructor
 WiFiManager::WiFiManager(Preferences& prefs, Logger& logger) : _preferences(prefs), _logger(logger) {
     _instance = this;
+    _wifiStateMutex = xSemaphoreCreateMutex();
+}
+
+// Log a failed ESP-IDF call without aborting (runtime paths must never panic-reboot)
+static void logEspError(Logger& logger, const char* what, esp_err_t err) {
+    if (err != ESP_OK) {
+        logger.error(String(what) + " failed: " + String(esp_err_to_name(err)));
+    }
 }
 
 // Core functionality methods
@@ -48,6 +56,12 @@ void WiFiManager::connectToWiFi() {
     safeCopy(wifi_password, _preferences.getString("wifi_password", "").c_str(), sizeof(wifi_password));
     _wifiChannelLock = _preferences.getInt("wifi_chan_lock", 0);
     if (_wifiChannelLock < 0 || _wifiChannelLock > 13) _wifiChannelLock = 0;
+
+    // Channel the saved network was on when it last worked. The fallback
+    // hotspot starts on it, so a later STA reconnect does not move the hotspot.
+    _savedStaChannel = _preferences.getInt("wifi_last_ch", 0);
+    if (_savedStaChannel < 1 || _savedStaChannel > 13) _savedStaChannel = 0;
+    _staChannel = _savedStaChannel;
 
     // Initialize ESP-IDF networking stack
     ESP_ERROR_CHECK(esp_netif_init());
@@ -73,6 +87,11 @@ void WiFiManager::connectToWiFi() {
                                                         &WiFiManager::wifi_event_handler,
                                                         NULL,
                                                         &instance_got_ip));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT,
+                                                        IP_EVENT_STA_LOST_IP,
+                                                        &WiFiManager::wifi_event_handler,
+                                                        NULL,
+                                                        &instance_lost_ip));
 
     if (wifi_ssid[0] != '\0' && wifi_password[0] != '\0') {
         _logger.info("Connecting to Wi-Fi...");
@@ -135,6 +154,11 @@ void WiFiManager::connectToWiFi() {
         // Optimize WiFi performance
         ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20));
         ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(84));
+
+        // Watch for a STA that never (re)connects and bring up the hotspot
+        // so the user can fix the credentials (also covers EMC web UI mode)
+        _hasCredentials = true;
+        startMonitorTask();
     } else {
         _logger.info("No Wi-Fi credentials found, starting AP mode");
         startAPMode();
@@ -143,13 +167,39 @@ void WiFiManager::connectToWiFi() {
 
 void WiFiManager::startAPMode() {
     _logger.info("Starting Access Point...");
-    
-    esp_netif_t* ap_netif = esp_netif_create_default_wifi_ap();
-    
+
+    esp_netif_t* ap_netif = ensureApNetif();
+
     // Configure access point
     wifi_config_t wifi_config;
+    fillApConfig(wifi_config);
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    // Get and store IP address
+    esp_netif_ip_info_t ip_info;
+    esp_netif_get_ip_info(ap_netif, &ip_info);
+    safeCopy(_apIpAddr, IPAddress(ip_info.ip.addr).toString().c_str(), sizeof(_apIpAddr));
+    safeCopy(ip_addr, _apIpAddr, sizeof(ip_addr));
+    _apActive = true;
+
+    _logger.info("AP IP address: " + String(ip_addr));
+}
+
+// Create the soft-AP netif once; it is reused by hotspot-only mode and fallback
+esp_netif_t* WiFiManager::ensureApNetif() {
+    if (_ap_netif == NULL) {
+        _ap_netif = esp_netif_create_default_wifi_ap();
+    }
+    return _ap_netif;
+}
+
+// Shared soft-AP settings for hotspot-only mode and AP fallback
+void WiFiManager::fillApConfig(wifi_config_t& wifi_config) {
     memset(&wifi_config, 0, sizeof(wifi_config_t));
-    
+
     strcpy((char*)wifi_config.ap.ssid, _ap_ssid);
     strcpy((char*)wifi_config.ap.password, _ap_password);
     wifi_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
@@ -158,20 +208,296 @@ void WiFiManager::startAPMode() {
 
     if (_wifiChannelLock >= 1 && _wifiChannelLock <= 13) {
         // Channel lock (CE/EMC testing) — in AP mode the ESP32 owns the channel
+        // (in AP+STA mode the AP follows the STA channel once STA connects)
         wifi_config.ap.channel = _wifiChannelLock;
         _logger.info("AP channel locked to " + String(_wifiChannelLock));
     }
-    
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    
-    // Get and store IP address
-    esp_netif_ip_info_t ip_info;
-    esp_netif_get_ip_info(ap_netif, &ip_info);
-    safeCopy(ip_addr, IPAddress(ip_info.ip.addr).toString().c_str(), sizeof(ip_addr));
+}
 
-    _logger.info("AP IP address: " + String(ip_addr));
+// Re-apply the runtime STA radio settings from connectToWiFi() after the
+// driver has been restarted. Errors are logged, never fatal.
+void WiFiManager::applyStaRadioSettings() {
+    logEspError(_logger, "esp_wifi_set_inactive_time", esp_wifi_set_inactive_time(WIFI_IF_STA, 10));
+    if (_wifiChannelLock == 0) {
+        esp_wifi_set_rssi_threshold(ROAMING_RSSI_THRESHOLD);
+    }
+    logEspError(_logger, "esp_wifi_set_bandwidth", esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20));
+    logEspError(_logger, "esp_wifi_set_max_tx_power", esp_wifi_set_max_tx_power(84));
+}
+
+// AP fallback monitor
+void WiFiManager::startMonitorTask() {
+    if (_monitorTask != NULL) return;  // enableWiFi() may re-enter connectToWiFi()
+
+    _lastStaOkMs = millis();  // no-connection timer starts now
+    BaseType_t ok = xTaskCreatePinnedToCore(
+        &WiFiManager::monitorTask
+        ,  "WiFi Monitor"
+        ,  6144  // Larger than other 4096 tasks: runs esp_wifi stop/set_mode/set_config/start (may write NVS) plus String logging
+        ,  this
+        ,  1  // Priority
+        ,  &_monitorTask
+        ,  1); // Run on core 1
+    if (ok != pdPASS) {
+        _monitorTask = NULL;
+        _logger.error("Failed to create WiFi monitor task - hotspot fallback unavailable");
+    }
+}
+
+void WiFiManager::monitorTask(void* param) {
+    WiFiManager* self = static_cast<WiFiManager*>(param);
+    for (;;) {
+        self->monitorTick();
+        vTaskDelay(pdMS_TO_TICKS(AP_FALLBACK_MONITOR_PERIOD_MS));
+    }
+}
+
+void WiFiManager::monitorTick() {
+    // Skip this tick if disableWiFi()/enableWiFi() is mid-transition
+    if (_wifiStateMutex == NULL || xSemaphoreTake(_wifiStateMutex, 0) != pdTRUE) return;
+
+    if (wifiDisabled.load() || !_hasCredentials.load()) {
+        xSemaphoreGive(_wifiStateMutex);
+        return;
+    }
+
+    bool hasIp = _staHasIp.load();
+    if (hasIp) {
+        _lastStaOkMs = millis();
+        _staAttemptActive = false;
+
+        // Remember the working network's channel across reboots (written
+        // only when it changes)
+        int ch = _staChannel.load();
+        if (ch >= 1 && ch <= 13 && ch != _savedStaChannel) {
+            _savedStaChannel = ch;
+            _preferences.putInt("wifi_last_ch", ch);
+        }
+    }
+
+    if (!_apFallbackActive.load()) {
+        // Load the timestamp before reading millis() so a concurrent update
+        // from the event handler can never make the subtraction wrap
+        unsigned long lastOk = _lastStaOkMs.load();
+        unsigned long now = millis();
+        if (!hasIp && (now - lastOk) >= AP_FALLBACK_TIMEOUT_MS &&
+            (now - _lastFallbackActionMs) >= AP_FALLBACK_ACTION_RETRY_MS) {
+            _lastFallbackActionMs = now;
+            enterApFallback();
+        }
+    } else {
+        syncApClientCount();
+        int clients = _apClientCount.load();
+
+        if (hasIp) {
+            // STA is back — drop the hotspot once it has been stable for a
+            // short grace period and nobody is using it (or after a hard cap)
+            unsigned long ipSince = _staIpSinceMs.load();
+            unsigned long now = millis();
+            unsigned long ipAge = now - ipSince;
+            bool idleExit = (ipAge >= AP_FALLBACK_EXIT_GRACE_MS) && (clients == 0);
+            bool forcedExit = (ipAge >= AP_FALLBACK_EXIT_MAX_MS);
+            if ((idleExit || forcedExit) &&
+                (now - _lastFallbackActionMs) >= AP_FALLBACK_ACTION_RETRY_MS) {
+                _lastFallbackActionMs = now;
+                exitApFallback(clients);
+            }
+        } else {
+            // Paced background STA retries. The hotspot and the STA share one
+            // radio: an attempt scans all channels (hotspot off-channel for a
+            // few seconds) and, if the network is found on another channel,
+            // moves the hotspot there and drops its clients. So: never while
+            // somebody has just joined or left, and rarely while it is in use.
+            // (Timestamp loaded before millis() so the subtraction cannot wrap.)
+            unsigned long lastClientEvent = _lastApClientEventMs.load();
+            unsigned long now = millis();
+            unsigned long sinceRetry = now - _lastStaRetryMs;
+            unsigned long sinceClient = now - lastClientEvent;
+
+            if (_staAttemptActive.load() && (now - _staAttemptStartMs) >= AP_FALLBACK_ATTEMPT_TIMEOUT_MS) {
+                // Still trying and no IP (e.g. associated but no DHCP lease,
+                // or working through several access points): give up for now
+                _staAttemptActive = false;
+                _logger.info("WiFi network '" + String(wifi_ssid) + "' attempt timed out - hotspot stays up");
+                esp_wifi_disconnect();
+            }
+
+            bool due;
+            if (clients > 0) {
+                due = (sinceRetry >= AP_FALLBACK_RETRY_BUSY_MS) && (sinceClient >= AP_FALLBACK_RETRY_BUSY_MS);
+            } else {
+                due = (sinceRetry >= AP_FALLBACK_RETRY_IDLE_MS) && (sinceClient >= AP_FALLBACK_CLIENT_QUIET_MS);
+            }
+            if (sinceRetry >= AP_FALLBACK_RETRY_MAX_DEFER_MS) {
+                due = true;  // a client that keeps joining and leaving must not block recovery forever
+            }
+
+            if (due && !_staAttemptActive.load()) {
+                _lastStaRetryMs = now;
+                _logger.info("Retrying WiFi network '" + String(wifi_ssid) + "' (hotspot clients: " +
+                             String(clients) + ")");
+                esp_err_t result = esp_wifi_connect();
+                if (result == ESP_OK || result == ESP_ERR_WIFI_CONN) {
+                    _staAttemptActive = true;
+                    _staAttemptStartMs = now;
+                } else {
+                    _logger.error("WiFi reconnect failed: " + String(result));
+                }
+            }
+        }
+    }
+
+    xSemaphoreGive(_wifiStateMutex);
+}
+
+// Event counting can drift (e.g. stations dropped by a mode change), so
+// periodically resync with the driver's station list
+void WiFiManager::syncApClientCount() {
+    wifi_sta_list_t sta_list;
+    if (esp_wifi_ap_get_sta_list(&sta_list) == ESP_OK) {
+        _apClientCount = sta_list.num;
+    }
+}
+
+// Switch to AP+STA. Called from the monitor task with _wifiStateMutex held.
+bool WiFiManager::enterApFallback() {
+    unsigned long lastOk = _lastStaOkMs.load();
+    unsigned long downSec = (millis() - lastOk) / 1000;
+    _logger.warn("No connection to WiFi network '" + String(wifi_ssid) + "' for " + String(downSec) +
+                 " s - starting fallback hotspot");
+
+    esp_netif_t* ap_netif = ensureApNetif();
+    if (ap_netif == NULL) {
+        _logger.error("Failed to create AP network interface - will retry");
+        return false;
+    }
+
+    wifi_config_t ap_config;
+    fillApConfig(ap_config);
+
+    // Start the hotspot on the saved network's channel when it is known. In
+    // AP+STA mode the hotspot must follow the STA's channel, so starting
+    // anywhere else means the first STA attempt that finds the network moves
+    // the hotspot and drops whoever is connected to it.
+    int staChannel = _staChannel.load();
+    if (_wifiChannelLock == 0 && staChannel >= 1 && staChannel <= 13) {
+        ap_config.ap.channel = staChannel;
+        _logger.info("Fallback hotspot will use channel " + String(staChannel) + " (channel of '" +
+                     String(wifi_ssid) + "')");
+    }
+
+    // Set before stopping so the STA disconnect/start events this transition
+    // generates don't trigger an immediate reconnect
+    _apClientCount = 0;
+    _staAttemptActive = false;
+    _apFallbackActive = true;
+
+    // Stop -> reconfigure -> start, so the soft-AP comes up with our SSID and
+    // password from its first beacon. Switching mode on a running driver would
+    // briefly start it with whatever AP config NVS holds (IDF default: open network).
+    esp_err_t err = esp_wifi_stop();
+    if (err == ESP_OK) err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
+    if (err == ESP_OK) err = esp_wifi_start();
+
+    if (err != ESP_OK) {
+        _logger.error("Failed to start fallback hotspot: " + String(esp_err_to_name(err)) + " - will retry");
+        // Restore plain STA operation so the normal reconnect loop keeps running
+        _apFallbackActive = false;
+        logEspError(_logger, "esp_wifi_set_mode(STA)", esp_wifi_set_mode(WIFI_MODE_STA));
+        esp_err_t startErr = esp_wifi_start();
+        logEspError(_logger, "esp_wifi_start", startErr);
+        if (startErr == ESP_OK) {
+            applyStaRadioSettings();
+            esp_wifi_connect();
+        }
+        return false;
+    }
+
+    applyStaRadioSettings();
+
+    esp_netif_ip_info_t ip_info;
+    if (esp_netif_get_ip_info(ap_netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
+        safeCopy(_apIpAddr, IPAddress(ip_info.ip.addr).toString().c_str(), sizeof(_apIpAddr));
+    }
+    if (!_staHasIp.load()) {
+        safeCopy(ip_addr, _apIpAddr, sizeof(ip_addr));
+    }
+    _apActive = true;
+    _lastStaRetryMs = millis();  // first background retry one interval from now
+
+    _logger.warn("Fallback hotspot '" + String(_ap_ssid) + "' active at http://" + String(_apIpAddr) +
+                 " - still retrying '" + String(wifi_ssid) + "' every " +
+                 String(AP_FALLBACK_RETRY_IDLE_MS / 1000) + " s while the hotspot is unused (held off for " +
+                 String(AP_FALLBACK_RETRY_BUSY_MS / 60000) + " min after a client joins)");
+    return true;
+}
+
+// Return to STA-only. Called from the monitor task with _wifiStateMutex held.
+bool WiFiManager::exitApFallback(int clients) {
+    // Clear first so an STA blip during the mode change reconnects immediately
+    _apFallbackActive = false;
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+        _apFallbackActive = true;
+        _logger.error("Failed to stop fallback hotspot: " + String(esp_err_to_name(err)) + " - will retry");
+        return false;
+    }
+
+    _apActive = false;
+    _apClientCount = 0;
+    _lastStaOkMs = millis();
+
+    // Report the STA address now that the hotspot is gone
+    esp_netif_ip_info_t ip_info;
+    if (sta_netif != NULL && esp_netif_get_ip_info(sta_netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
+        safeCopy(ip_addr, IPAddress(ip_info.ip.addr).toString().c_str(), sizeof(ip_addr));
+    }
+
+    if (clients > 0) {
+        _logger.warn("WiFi network '" + String(wifi_ssid) + "' stable - stopping fallback hotspot (disconnecting " +
+                     String(clients) + " client(s)). IP: " + String(ip_addr));
+    } else {
+        _logger.warn("WiFi network '" + String(wifi_ssid) + "' reconnected - fallback hotspot stopped. IP: " +
+                     String(ip_addr));
+    }
+    return true;
+}
+
+// STA no longer has an IP: start the no-connection timer from this moment.
+// Called from the event loop task.
+void WiFiManager::markStaIpLost() {
+    if (_staHasIp.exchange(false)) {
+        _lastStaOkMs = millis();
+        if (_apFallbackActive.load()) {
+            // STA address is gone — report the hotspot address instead
+            safeCopy(ip_addr, _apIpAddr, sizeof(ip_addr));
+        }
+    }
+}
+
+// AP fallback status
+bool WiFiManager::isApActive() const {
+    return _apActive.load() && !wifiDisabled.load();
+}
+
+bool WiFiManager::isApFallbackActive() const {
+    return _apFallbackActive.load();
+}
+
+const char* WiFiManager::getApSsid() const {
+    return _ap_ssid;
+}
+
+const char* WiFiManager::getApPassword() const {
+    return _ap_password;
+}
+
+const char* WiFiManager::getWiFiModeString() const {
+    if (wifiDisabled.load()) return "DISABLED";
+    if (_apFallbackActive.load()) return "AP_FALLBACK";
+    if (_apActive.load()) return "AP";
+    return "STA";
 }
 
 // Status and information methods
@@ -251,20 +577,41 @@ const char* WiFiManager::getHostname() {
 
 // WiFi disable/enable methods
 void WiFiManager::disableWiFi(bool persistent) {
+    xSemaphoreTake(_wifiStateMutex, portMAX_DELAY);
     wifiDisabled = true;
     if (persistent) {
         _preferences.putBool("wifiDisabled", true);
     }
     esp_wifi_disconnect();
     esp_wifi_stop();
+
+    if (_apFallbackActive.load()) {
+        // Drop back to plain STA so enableWiFi() restarts cleanly; the fallback
+        // timer brings the hotspot back later if it is still needed. If the
+        // mode change fails, keep the fallback flags so they match the driver.
+        esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+        if (err == ESP_OK) {
+            _apFallbackActive = false;
+            _apActive = false;
+            safeCopy(ip_addr, "0.0.0.0", sizeof(ip_addr));
+        } else {
+            logEspError(_logger, "esp_wifi_set_mode(STA)", err);
+        }
+    }
+    _apClientCount = 0;
+    _staHasIp = false;  // DISCONNECTED handler returns early while disabled
     wifiConnected = false;
     _logger.info("WiFi disabled" + String(persistent ? " (persistent)" : " (until reboot)"));
+    xSemaphoreGive(_wifiStateMutex);
 }
 
 void WiFiManager::enableWiFi(bool persistent) {
+    xSemaphoreTake(_wifiStateMutex, portMAX_DELAY);
     if (persistent) {
         _preferences.putBool("wifiDisabled", false);
     }
+    // Restart the no-connection timer so the hotspot fallback doesn't fire instantly
+    _lastStaOkMs = millis();
     wifiDisabled = false;
     if (sta_netif == NULL) {
         // WiFi was never initialized (persistent disable at boot) — full init
@@ -273,8 +620,12 @@ void WiFiManager::enableWiFi(bool persistent) {
         // WiFi was previously running — just restart
         esp_wifi_start();
         esp_wifi_connect();
+        if (_hasCredentials.load()) {
+            applyStaRadioSettings();
+        }
     }
     _logger.info("WiFi enabled" + String(persistent ? " (persistent)" : " (until reboot)"));
+    xSemaphoreGive(_wifiStateMutex);
 }
 
 // Static event handler
@@ -286,6 +637,8 @@ void WiFiManager::wifi_event_handler(void* arg, esp_event_base_t event_base, int
         switch (event_id) {
             case WIFI_EVENT_STA_START: {
                 inst->_logger.info("WiFi station mode started");
+                // In hotspot fallback the monitor task paces STA attempts
+                if (inst->_apFallbackActive.load()) break;
                 esp_err_t result = esp_wifi_connect();
                 if (result != ESP_OK && result != ESP_ERR_WIFI_CONN) {
                     inst->_logger.error("WiFi connect failed: " + String(result));
@@ -303,6 +656,9 @@ void WiFiManager::wifi_event_handler(void* arg, esp_event_base_t event_base, int
                 inst->_logger.info("Connected to AP BSSID: " + String(bssid_str) + 
                                        ", Channel: " + String(event->channel));
                 inst->wifiConnected = true;
+                // The channel the fallback hotspot should sit on (saved to
+                // Preferences by the monitor task once an IP is obtained)
+                inst->_staChannel = event->channel;
                 break;
             }
             
@@ -324,6 +680,7 @@ void WiFiManager::wifi_event_handler(void* arg, esp_event_base_t event_base, int
                 wifi_event_sta_disconnected_t* event = (wifi_event_sta_disconnected_t*)event_data;
                 uint8_t reason = event->reason;
                 inst->_logger.error("WiFi disconnected. Reason: " + String(reason));
+                inst->_staAttemptActive = false;  // any fallback STA attempt has ended
 
                 // Don't reconnect if WiFi was intentionally disabled
                 if (inst->wifiDisabled.load()) return;
@@ -332,12 +689,21 @@ void WiFiManager::wifi_event_handler(void* arg, esp_event_base_t event_base, int
                 // transitioning to a new AP.  Don't mark WiFi as down; just
                 // trigger reconnect as a safety net.
                 bool isRoaming = (reason == WIFI_REASON_ASSOC_LEAVE  // 8
-                               || reason == 200);                          // ROAMING
+                               || reason == WIFI_REASON_BEACON_TIMEOUT);   // 200 (beacon timeout, not roaming)
+                bool hadIp = inst->_staHasIp.load();
 
                 if (isRoaming) {
                     inst->_logger.info("Roaming event (reason " + String(reason) + ") — reconnecting to best AP");
                 } else {
                     inst->wifiConnected = false;
+                    inst->markStaIpLost();
+                }
+
+                // In hotspot fallback, continuous reconnects (each an all-channel
+                // scan) would make the soft-AP unusable — let the monitor task
+                // pace them. Exception: roaming away from a working link.
+                if (inst->_apFallbackActive.load() && !(isRoaming && hadIp)) {
+                    break;
                 }
 
                 // Attempt reconnection (safe even during roaming)
@@ -347,14 +713,58 @@ void WiFiManager::wifi_event_handler(void* arg, esp_event_base_t event_base, int
                 }
                 break;
             }
+
+            case WIFI_EVENT_AP_STACONNECTED: {
+                wifi_event_ap_staconnected_t* event = (wifi_event_ap_staconnected_t*)event_data;
+                int clients = inst->_apClientCount.fetch_add(1) + 1;
+                inst->_lastApClientEventMs = millis();  // holds off STA retries
+                char mac_str[18];
+                sprintf(mac_str, "%02x:%02x:%02x:%02x:%02x:%02x",
+                        event->mac[0], event->mac[1], event->mac[2],
+                        event->mac[3], event->mac[4], event->mac[5]);
+                inst->_logger.info("Hotspot client connected: " + String(mac_str) + " (clients: " + String(clients) + ")");
+                break;
+            }
+
+            case WIFI_EVENT_AP_STADISCONNECTED: {
+                wifi_event_ap_stadisconnected_t* event = (wifi_event_ap_stadisconnected_t*)event_data;
+                // Decrement, clamped at zero (count is also resynced by the monitor)
+                int clients = inst->_apClientCount.load();
+                while (clients > 0 && !inst->_apClientCount.compare_exchange_weak(clients, clients - 1)) {
+                }
+                inst->_lastApClientEventMs = millis();  // it may be about to rejoin
+                char mac_str[18];
+                sprintf(mac_str, "%02x:%02x:%02x:%02x:%02x:%02x",
+                        event->mac[0], event->mac[1], event->mac[2],
+                        event->mac[3], event->mac[4], event->mac[5]);
+                inst->_logger.info("Hotspot client disconnected: " + String(mac_str) +
+                                   " (clients: " + String(inst->_apClientCount.load()) + ")");
+                break;
+            }
         }
-    } 
+    }
+    else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_LOST_IP) {
+        inst->_logger.warn("Station IP address lost");
+        inst->markStaIpLost();
+    }
     else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*)event_data;
         inst->_logger.info("Got IP: " + IPAddress(event->ip_info.ip.addr).toString());
 
         safeCopy(inst->ip_addr, IPAddress(event->ip_info.ip.addr).toString().c_str(), sizeof(inst->ip_addr));
         inst->wifiConnected = true;
+
+        // Fallback timer bookkeeping (since-timestamp written before the flag)
+        unsigned long now = millis();
+        if (!inst->_staHasIp.load()) {
+            inst->_staIpSinceMs = now;
+        }
+        inst->_lastStaOkMs = now;
+        inst->_staHasIp = true;
+        if (inst->_apFallbackActive.load()) {
+            inst->_logger.info("WiFi network '" + String(inst->wifi_ssid) +
+                               "' reachable again - hotspot will stop once it is idle");
+        }
 
         // (Re)start mDNS every time we get an IP
         MDNS.end();

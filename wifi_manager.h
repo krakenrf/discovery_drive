@@ -59,11 +59,21 @@ public:
     void disableWiFi(bool persistent);
     void enableWiFi(bool persistent);
 
+    // Hotspot / AP fallback status
+    bool isApActive() const;            // soft-AP interface is up (hotspot-only mode OR fallback)
+    bool isApFallbackActive() const;    // AP is up because STA could not connect (credentials exist)
+    const char* getApSsid() const;
+    const char* getApPassword() const;
+    const char* getWiFiModeString() const;  // "DISABLED", "AP", "AP_FALLBACK" or "STA"
+
+    // Bring up the hotspot alongside STA after this long without a station IP
+    static constexpr unsigned long AP_FALLBACK_TIMEOUT_MS = 180000;
+
     // Public state variables
     char ip_addr[16] = "0.0.0.0";
-    bool wifiConnected = false;
+    std::atomic<bool> wifiConnected{false};
     std::atomic<bool> wifiDisabled{false};
-    
+
 private:
     // Core references
     Preferences& _preferences;
@@ -81,19 +91,63 @@ private:
     static constexpr unsigned long ROAMING_COOLDOWN_MS = 30000;   // 30s between roaming attempts
     unsigned long _lastRoamingAttemptMs = 0;
 
+    // AP fallback configuration (see AP_FALLBACK_TIMEOUT_MS above)
+    static constexpr unsigned long AP_FALLBACK_MONITOR_PERIOD_MS = 1000;    // monitor task tick
+    static constexpr unsigned long AP_FALLBACK_RETRY_IDLE_MS = 120000;      // STA retry while no hotspot client (also the delay before the first retry, when the user is most likely joining)
+    static constexpr unsigned long AP_FALLBACK_RETRY_BUSY_MS = 600000;      // STA retry while hotspot client(s) connected (also: min time since the last client joined/left)
+    static constexpr unsigned long AP_FALLBACK_CLIENT_QUIET_MS = 60000;     // no STA retry this soon after a hotspot client joined/left (it may be rejoining)
+    static constexpr unsigned long AP_FALLBACK_RETRY_MAX_DEFER_MS = 1800000; // retry STA at least this often whatever the hotspot is doing
+    static constexpr unsigned long AP_FALLBACK_ATTEMPT_TIMEOUT_MS = 20000;  // abandon an STA attempt that has no IP after this long
+    static constexpr unsigned long AP_FALLBACK_EXIT_GRACE_MS = 30000;       // STA must hold an IP this long before AP drops
+    static constexpr unsigned long AP_FALLBACK_EXIT_MAX_MS = 600000;        // drop AP after this long on STA even with clients
+    static constexpr unsigned long AP_FALLBACK_ACTION_RETRY_MS = 10000;     // min gap between enter/exit attempts
+
     // Access Point configuration
     const char* _ap_ssid = "discoverydrive_HOTSPOT";
     const char* _ap_password = "discoverydrive";
-    
+    char _apIpAddr[16] = "192.168.4.1";
+
+    // AP fallback state (shared between event loop, monitor task and web/serial getters)
+    std::atomic<bool> _hasCredentials{false};
+    std::atomic<bool> _apActive{false};
+    std::atomic<bool> _apFallbackActive{false};
+    std::atomic<int> _apClientCount{0};
+    std::atomic<bool> _staHasIp{false};
+    std::atomic<unsigned long> _staIpSinceMs{0};    // when STA last acquired its IP
+    std::atomic<unsigned long> _lastStaOkMs{0};     // last time STA was known to have an IP
+    std::atomic<unsigned long> _lastApClientEventMs{0}; // last time a hotspot client joined or left
+    std::atomic<int> _staChannel{0};                // channel the saved network was last seen on (0 = unknown)
+    int _savedStaChannel = 0;                       // value of "wifi_last_ch" in Preferences; monitor task only
+    unsigned long _lastStaRetryMs = 0;              // monitor task only
+    unsigned long _staAttemptStartMs = 0;           // monitor task only
+    std::atomic<bool> _staAttemptActive{false};     // a fallback STA attempt is in progress (cleared when it fails or gets an IP)
+    unsigned long _lastFallbackActionMs = 0;        // monitor task only
+    SemaphoreHandle_t _wifiStateMutex = NULL;       // serialises monitor transitions vs disable/enable
+    TaskHandle_t _monitorTask = NULL;
+
     // Network configuration
     char _hostname[33] = "discoverydrive";
     int _httpPort = 80;
-    
+
     // ESP-IDF network interface
     esp_netif_t* sta_netif = NULL;
+    esp_netif_t* _ap_netif = NULL;
     esp_event_handler_instance_t instance_any_id;
     esp_event_handler_instance_t instance_got_ip;
-    
+    esp_event_handler_instance_t instance_lost_ip;
+
+    // AP fallback helpers
+    esp_netif_t* ensureApNetif();
+    void fillApConfig(wifi_config_t& wifi_config);
+    void applyStaRadioSettings();
+    void startMonitorTask();
+    void monitorTick();
+    void syncApClientCount();
+    bool enterApFallback();
+    bool exitApFallback(int clients);
+    void markStaIpLost();
+    static void monitorTask(void* param);
+
     // Static members
     static WiFiManager* _instance;
     static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);

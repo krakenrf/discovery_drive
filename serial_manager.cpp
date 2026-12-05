@@ -241,6 +241,27 @@ void SerialManager::setWiFiManager(WiFiManager* wm) {
 }
 
 bool SerialManager::processWiFiCommands(const String& input) {
+    // WIFI_RESET only touches Preferences, so it is handled before the
+    // _wifiManager null guard. Its prefix does not overlap WIFI_ON*/WIFI_OFF*.
+    if (input.startsWith("WIFI_RESET")) {
+        const char* apSsid = _wifiManager ? _wifiManager->getApSsid() : "discoverydrive_HOTSPOT";
+        const char* apPassword = _wifiManager ? _wifiManager->getApPassword() : "discoverydrive";
+
+        _preferences.putString("wifi_ssid", "");
+        _preferences.putString("wifi_password", "");
+        _preferences.putBool("wifiDisabled", false);
+        _logger.info("WiFi credentials reset via serial");
+
+        Serial.println("WiFi credentials cleared. Restarting in hotspot mode...");
+        Serial.println("Connect to WiFi network: " + String(apSsid));
+        Serial.println("Hotspot password: " + String(apPassword));
+        Serial.println("Then open http://192.168.4.1 and enter new credentials under WiFi Setup.");
+        Serial.flush();
+        delay(1000);
+        ESP.restart();
+        return true;
+    }
+
     if (!_wifiManager) return false;
 
     if (input.startsWith("WIFI_OFF_P")) {
@@ -409,12 +430,20 @@ void SerialManager::printStatusInfo() {
     
     // === NETWORK CONFIGURATION ===
     Serial.println("--- Network Configuration ---");
-    if (_wifiManager && _wifiManager->wifiDisabled.load()) {
-        Serial.println("WiFi:           DISABLED");
+    if (_wifiManager) {
+        Serial.println("WiFi Mode: " + String(_wifiManager->getWiFiModeString()));
+        if (!_wifiManager->wifiDisabled.load()) {
+            Serial.println("IP Address: " + String(_wifiManager->ip_addr));
+        }
+        if (_wifiManager->isApActive()) {
+            Serial.println("Hotspot SSID: " + String(_wifiManager->getApSsid()));
+        }
     }
     Serial.println("HTTP Port: " + String(_preferences.getInt("http_port", 80)));
     Serial.println("Rotctl Port: " + String(_preferences.getInt("rotctl_port", 4533)));
-    Serial.println("WiFi SSID: " + _preferences.getString("wifi_ssid", "discoverydish_HOTSPOT"));
+    // getString returns "" (not the default) when hotspot mode saved an empty SSID
+    String savedSsid = _preferences.getString("wifi_ssid", "");
+    Serial.println("Saved WiFi SSID: " + (savedSsid.length() != 0 ? savedSsid : String("(none saved - hotspot mode)")));
     
     // === STELLARIUM SETTINGS ===
     Serial.println("--- Stellarium Settings ---");

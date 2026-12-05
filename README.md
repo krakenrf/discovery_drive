@@ -8,20 +8,85 @@ Enable USB-CDC On Boot, and USB Mode: USB-OTG (TinyUSB) to enable serial over US
 
 Partition Scheme - Minimal SPIFFS 19.MB APP with OTA/190kB SPIFFS
 
+## WiFi recovery
+
+If the device cannot join its saved WiFi network (wrong password, network
+renamed, router replaced), use one of the following.
+
+**Automatic hotspot fallback.** After about 3 minutes without a WiFi
+connection the device starts its own hotspot, `discoverydrive_HOTSPOT`
+(password `discoverydrive`). Connect to it, browse to `http://192.168.4.1`, and
+re-enter your network credentials under WiFi Setup. The device keeps retrying
+the saved network in the background and turns the hotspot off again once it
+reconnects, so a router that is merely slow to boot after a power cut needs no
+action.
+
+**USB serial recovery.** Connect the device over USB and open a serial terminal
+at 19200 baud. Send `WIFI_RESET` to clear the saved WiFi credentials (and any
+persistent `WIFI_OFF_P` setting); the device restarts straight into hotspot
+mode and prints the hotspot name and password. Other useful commands:
+`STATUS` shows the current WiFi mode and IP address, and `RESET_WEB_PW` clears
+a forgotten web interface login.
+
+**Last resort.** Reflash the firmware from the Arduino IDE with Tools > "Erase
+All Flash Before Sketch Upload" set to Enabled. This wipes all settings,
+including calibration and offsets, so the device must be set up again
+afterwards, and the web UI files must be uploaded again with the LittleFS
+upload tool.
+
+## Updating firmware from the command line
+
+`scripts/dd_update_firmware.py` installs a firmware file,
+`discovery_drive.ino.bin`, over USB without the Arduino IDE. It needs Python 3
+and esptool (`pip install esptool`). Connect the device with a USB data cable
+and run:
+
+```
+python scripts/dd_update_firmware.py          (finds the port by itself)
+python scripts/dd_update_firmware.py COM5     (or /dev/ttyACM0 on Linux)
+```
+
+The script asks where `discovery_drive.ino.bin` is. Press Enter to use the one
+next to the script, or type or drag in its path (a folder containing it also
+works). To skip the question, give the file with
+`--app path/to/discovery_drive.ino.bin`. When the script is not run from a
+terminal, it uses the file next to the script.
+
+Only the application and the boot-slot selector are written, so settings,
+calibration and the web UI files are kept. The rotator restarts and the motors
+stop during the update. Add `--dry-run` to check the file and print the
+esptool command without running it. If flashing fails, hold the BOOT button
+while plugging in the USB cable and run the command again; afterwards
+power-cycle the rotator if it does not start by itself.
+
+To update over WiFi, use the web interface's firmware update page at
+`http://<device>/ota` instead.
+
 ## EMC test mode
 
-For EMC compliance testing, browse to `http://<device>/enterEmcMode` (e.g.
+The EMC test mode is only present in a special EMC test build. The standard
+firmware leaves it out, because the RF test library it needs reserves about
+42 KB of RAM whenever it is linked, which leaves too little free memory for
+WiFi in normal operation. To make the EMC test build, set `EMC_TEST_BUILD` to
+`1` in `emc_test.h` (or pass `-DEMC_TEST_BUILD=1` to the compiler), install the
+EMC_RFTest library (see below) and build as usual. In the standard firmware
+`/enterEmcMode` answers that the mode is not included.
+
+With the EMC test build, browse to `http://<device>/enterEmcMode` (e.g.
 `http://discoverydrive.local/enterEmcMode`). The device reboots into a minimal
-test interface (motors disabled) from which a continuous CW carrier can be
-started on a chosen 2.4 GHz channel with 0-20 dB TX attenuation. The carrier
-transmits until power cycle; the "Clear EMC Test Mode Flag" button followed by
-Reboot returns the device to the normal interface. There is deliberately no
-button for this in the main UI.
+test interface (motors disabled) from which a continuous test transmission can
+be started on a chosen 2.4 GHz channel with 0-20 dB TX attenuation. Selectable
+test signals: CW carrier (unmodulated), 802.11b (11 Mbps CCK), 802.11g
+(54 Mbps OFDM), or 802.11n (MCS7 HT20) modulated packets at continuous duty
+cycle. The signal transmits until power cycle; the "Clear EMC Test Mode Flag"
+button followed by Reboot returns the device to the normal interface. There is
+deliberately no button for this in the main UI.
 
-## Required library: EMC_RFTest
+## Library for the EMC test build: EMC_RFTest
 
-The EMC test mode (CW carrier for EMC compliance testing) links against
-Espressif's precompiled RF certification test library. Before building, copy
+The standard firmware does not need this library. The EMC test build
+(`EMC_TEST_BUILD` set to `1`) links against Espressif's precompiled RF
+certification test library. Before building it, copy
 `arduino_libraries/EMC_RFTest` into your Arduino sketchbook libraries folder
 (e.g. `Documents/Arduino/libraries/EMC_RFTest`).
 

@@ -35,7 +35,7 @@
 #endif
 
 // Firmware version
-const char* FIRMWARE_VERSION = "2.0.2";
+const char* FIRMWARE_VERSION = "2.1.0";
 
 // i2c PIN Settings
 const int _SDA_PIN = 7;
@@ -129,7 +129,7 @@ void setup() {
   xTaskCreatePinnedToCore(
     HandleWebRequests
     ,  "Web Server Task"
-    ,  16384  // Reduced from 20KB — static JSON docs keep heap usage bounded
+    ,  10240  // Reduced from 16KB — measured peak use about 3.5 KB (page loads and OTA firmware upload)
     ,  NULL
     ,  1  // Priority (lower than LWIP tasks)
     ,  NULL
@@ -198,6 +198,11 @@ void setup() {
     ,  2  // Priority
     ,  NULL // Task handle is not used here - simply pass NULL
     ,  1);
+
+  // setup() runs in the Arduino loop task, and loop() has nothing to do:
+  // everything runs in the tasks created above. Delete the loop task so its
+  // 8 KB stack goes back to the heap.
+  vTaskDelete(NULL);
 }
 
 /*--------------------------------------------------*/
@@ -339,6 +344,8 @@ void ReadWiFi(void *pvParameters){
 }
 
 // Does nothing
+// Only reached if setup() returned early (e.g. LittleFS failed to mount);
+// normally the loop task is deleted at the end of setup().
 void loop() {
   delay(10000);
 }
