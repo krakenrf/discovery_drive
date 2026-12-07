@@ -477,6 +477,74 @@ tr.section-divider td {
   background-color: transparent;
 }
 
+/* Rotator Status: compact key/value grid, two items per row (one on narrow screens).
+   Outer top/left border on the grid plus right/bottom border on each item gives
+   single 1px lines between cells, like the collapsed tables. */
+.status-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid #ddd;
+  border-left: 1px solid #ddd;
+  font-size: 0.9em;
+  line-height: 1.3;
+}
+
+.status-grid + .status-grid {
+  margin-top: 6px;
+}
+
+.status-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 2px 8px;
+  border-right: 1px solid #ddd;
+  border-bottom: 1px solid #ddd;
+}
+
+.status-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.status-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: right;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* Full-width items, and a lone last item, so no half-empty row is left */
+.status-item-wide,
+.status-item:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
+/* Zebra stripes by visual row (two items per row) */
+.status-grid .status-item:nth-child(4n+1),
+.status-grid .status-item:nth-child(4n+2) {
+  background-color: #f9f9f9;
+}
+
+@media (max-width: 600px) {
+  .status-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .status-grid .status-item:nth-child(4n+1),
+  .status-grid .status-item:nth-child(4n+2) {
+    background-color: transparent;
+  }
+
+  .status-grid .status-item:nth-child(odd) {
+    background-color: #f9f9f9;
+  }
+}
+
 /* Table group header rows */
 .table-group-header {
   background-color: #e8f0fe !important;

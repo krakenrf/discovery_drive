@@ -63,150 +63,64 @@
 
   <div class="section-box">
     <h2>Rotator Status</h2>
-    <table>
-      <tr>
-        <th>Parameter</th>
-        <th>Value</th>
-      </tr>
-      <tr>
-        <td>Corrected Angle Azimuth</td>
-        <td><span id="correctedAngle_az">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Corrected Angle Elevation</td>
-        <td><span id="correctedAngle_el">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Azimuth Setpoint</td>
-        <td><span id="setpoint_az">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Elevation Setpoint</td>
-        <td><span id="setpoint_el">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Azimuth Error</td>
-        <td><span id="error_az">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Elevation Error</td>
-        <td><span id="error_el">Loading...</span></td>
-      </tr>
-      <tr class="section-divider"><td colspan="2"></td></tr>
-      <tr>
-        <td>Azimuth State</td>
-        <td><span id="setPointState_az">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Elevation State</td>
-        <td><span id="setPointState_el">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>AZ Motor Latched</td>
-        <td><span id="isAzMotorLatched">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>EL Motor Latched</td>
-        <td><span id="isElMotorLatched">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>AZ Motor Speed</td>
-        <td><span id="motorSpeedPctAz">Loading...</span>%</td>
-      </tr>
-      <tr>
-        <td>EL Motor Speed</td>
-        <td><span id="motorSpeedPctEl">Loading...</span>%</td>
-      </tr>
-      <tr>
-        <td>Tolerance AZ</td>
-        <td><span id="toleranceAz">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Tolerance EL</td>
-        <td><span id="toleranceEl">Loading...</span></td>
-      </tr>
-      <tr class="section-divider"><td colspan="2"></td></tr>
-      <tr>
-        <td>Direction Lock</td>
-        <td><span id="directionLockStatus">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Smooth Tracking</td>
-        <td><span id="smoothTrackingActive">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Kalman AZ Vel</td>
-        <td><span id="kalmanAzVel">-</span></td>
-      </tr>
-      <tr>
-        <td>Kalman EL Vel</td>
-        <td><span id="kalmanElVel">-</span></td>
-      </tr>
-      <tr class="section-divider"><td colspan="2"></td></tr>
-      <tr>
-        <td>Elevation Tare Angle</td>
-        <td><span id="el_startAngle">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Needs Unwind</td>
-        <td><span id="needs_unwind">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Serial Active</td>
-        <td><span id="serialActive">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Safe Mode</td>
-        <td><span id="safeModeStatus">Loading...</span></td>
-      </tr>
-      <tr class="section-divider"><td colspan="2"></td></tr>
-      <tr>
-        <td>Hall AZ Sensor I2C Error</td>
-        <td><span id="i2cErrorFlag_az">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Hall EL Sensor I2C Error</td>
-        <td><span id="i2cErrorFlag_el">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Bad Angle Error</td>
-        <td><span id="badAngleFlag">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Magnet Error</td>
-        <td><span id="magnetFault">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Fault Tripped</td>
-        <td><span id="faultTripped">Loading...</span></td>
-      </tr>
-      <tr class="section-divider"><td colspan="2"></td></tr>
-      <tr>
-        <td>Input Voltage (V)</td>
-        <td><span id="inputVoltage">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Current Draw (A)</td>
-        <td><span id="currentDraw">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Rotator Power Draw (W)</td>
-        <td><span id="rotatorPowerDraw">Loading...</span></td>
-      </tr>
-      <tr class="section-divider"><td colspan="2"></td></tr>
-      <tr>
-        <td>Wind Stow Active</td>
-        <td><span id="windStowActive">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Wind Stow Reason</td>
-        <td><span id="windStowReason">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>Wind Tracking Active</td>
-        <td><span id="windTrackingActive">Loading...</span></td>
-      </tr>
-    </table>
+    <div class="status-grid">
+      <div class="status-item"><span class="status-label">Corrected Angle AZ</span><span class="status-value"><span id="correctedAngle_az">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Corrected Angle EL</span><span class="status-value"><span id="correctedAngle_el">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Azimuth Setpoint</span><span class="status-value"><span id="setpoint_az">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Elevation Setpoint</span><span class="status-value"><span id="setpoint_el">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Azimuth Error</span><span class="status-value"><span id="error_az">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Elevation Error</span><span class="status-value"><span id="error_el">Loading...</span></span></div>
+    </div>
+    <div class="status-grid">
+      <div class="status-item"><span class="status-label">Azimuth State</span><span class="status-value"><span id="setPointState_az">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Elevation State</span><span class="status-value"><span id="setPointState_el">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">AZ Motor Latched</span><span class="status-value"><span id="isAzMotorLatched">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">EL Motor Latched</span><span class="status-value"><span id="isElMotorLatched">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">AZ Motor Speed</span><span class="status-value"><span id="motorSpeedPctAz">Loading...</span>%</span></div>
+      <div class="status-item"><span class="status-label">EL Motor Speed</span><span class="status-value"><span id="motorSpeedPctEl">Loading...</span>%</span></div>
+      <div class="status-item"><span class="status-label">Tolerance AZ</span><span class="status-value"><span id="toleranceAz">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Tolerance EL</span><span class="status-value"><span id="toleranceEl">Loading...</span></span></div>
+    </div>
+    <div class="status-grid">
+      <div class="status-item"><span class="status-label">Direction Lock</span><span class="status-value"><span id="directionLockStatus">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Smooth Tracking</span><span class="status-value"><span id="smoothTrackingActive">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Kalman AZ Vel</span><span class="status-value"><span id="kalmanAzVel">-</span></span></div>
+      <div class="status-item"><span class="status-label">Kalman EL Vel</span><span class="status-value"><span id="kalmanElVel">-</span></span></div>
+    </div>
+    <div class="status-grid">
+      <div class="status-item"><span class="status-label">Elevation Tare Angle</span><span class="status-value"><span id="el_startAngle">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Needs Unwind</span><span class="status-value"><span id="needs_unwind">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Serial Active</span><span class="status-value"><span id="serialActive">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Safe Mode</span><span class="status-value"><span id="safeModeStatus">Loading...</span></span></div>
+    </div>
+    <div class="status-grid">
+      <div class="status-item"><span class="status-label">AZ Sensor Hold (I2C)</span><span class="status-value"><span id="i2cErrorFlag_az">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">EL Sensor Hold (I2C)</span><span class="status-value"><span id="i2cErrorFlag_el">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">AZ Sensor Ready</span><span class="status-value"><span id="azSensorReady">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">EL Sensor Ready</span><span class="status-value"><span id="elSensorReady">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">AZ Sensor I2C Errors</span><span class="status-value"><span id="i2cErrorCount_az">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">EL Sensor I2C Errors</span><span class="status-value"><span id="i2cErrorCount_el">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">I2C Bus Recoveries</span><span class="status-value"><span id="i2cBusRecoveries">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">AZ Sensor Address Repairs</span><span class="status-value"><span id="azAddressRepairs">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">INA219 Available</span><span class="status-value"><span id="ina219Available">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">INA219 Read Error Count</span><span class="status-value"><span id="ina219ErrorCount">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Free RAM (heap)</span><span class="status-value"><span id="freeHeap">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Lowest Free RAM</span><span class="status-value"><span id="minFreeHeap">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Largest Free Block</span><span class="status-value"><span id="maxAllocHeap">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Bad Angle Error</span><span class="status-value"><span id="badAngleFlag">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Magnet Error</span><span class="status-value"><span id="magnetFault">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Fault Tripped</span><span class="status-value"><span id="faultTripped">Loading...</span></span></div>
+    </div>
+    <div class="status-grid">
+      <div class="status-item"><span class="status-label">Input Voltage (V)</span><span class="status-value"><span id="inputVoltage">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Current Draw (A)</span><span class="status-value"><span id="currentDraw">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Rotator Power Draw (W)</span><span class="status-value"><span id="rotatorPowerDraw">Loading...</span></span></div>
+    </div>
+    <div class="status-grid">
+      <div class="status-item"><span class="status-label">Wind Stow Active</span><span class="status-value"><span id="windStowActive">Loading...</span></span></div>
+      <div class="status-item"><span class="status-label">Wind Tracking Active</span><span class="status-value"><span id="windTrackingActive">Loading...</span></span></div>
+      <div class="status-item status-item-wide"><span class="status-label">Wind Stow Reason</span><span class="status-value"><span id="windStowReason">Loading...</span></span></div>
+    </div>
 
     <h3>Debug Level Control</h3>
     <p>Note that Serial Error Output must be disabled if you are using the Serial rotctl interface, or it will interfere with rotctl messages.</p>

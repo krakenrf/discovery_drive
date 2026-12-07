@@ -272,8 +272,13 @@ void WebServerManager::setupMotorControlRoutes() {
     });
 
     server->on("/calEl", HTTP_GET, [this]() {
-        msc.calibrate_elevation();
-        server->send(200, "text/plain", "Cal Complete");
+        if (msc.calibrate_elevation()) {
+            server->send(200, "text/plain", "Cal Complete");
+        } else if (!msc.calMode) {
+            server->send(200, "text/plain", "Cal Mode OFF");
+        } else {
+            server->send(503, "text/plain", "Cal Failed - EL sensor unreadable");
+        }
     });
 
     server->on("/moveAz", HTTP_GET, [this]() {
@@ -862,6 +867,19 @@ void WebServerManager::setupAPIRoutes() {
         // Status flags
         doc["i2cErrorFlag_az"] = (int)msc.i2cErrorFlag_az.load();
         doc["i2cErrorFlag_el"] = (int)msc.i2cErrorFlag_el.load();
+        doc["i2cErrorCount_az"] = msc.i2cErrorCount_az.load();
+        doc["i2cErrorCount_el"] = msc.i2cErrorCount_el.load();
+        doc["i2cBusRecoveries"] = msc.i2cBusRecoveries.load();
+        doc["azAddressRepairs"] = msc.azAddressRepairs.load();
+        doc["ina219ErrorCount"] = ina219Manager.getReadErrorCount();
+        doc["azSensorReady"] = (int)msc.azSensorReady.load();
+        doc["elSensorReady"] = (int)msc.elSensorReady.load();
+        doc["ina219Available"] = (int)ina219Manager.isSensorAvailable();
+        // Heap statistics (bytes)
+        doc["freeHeap"] = ESP.getFreeHeap();
+        doc["minFreeHeap"] = ESP.getMinFreeHeap();     // low-water mark since boot
+        doc["maxAllocHeap"] = ESP.getMaxAllocHeap();   // largest free block (fragmentation)
+        doc["heapSize"] = ESP.getHeapSize();
         doc["faultTripped"] = (int)msc.global_fault.load();
         doc["badAngleFlag"] = (int)msc.badAngleFlag.load();
         doc["magnetFault"] = (int)msc.magnetFault.load();

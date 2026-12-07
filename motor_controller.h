@@ -46,6 +46,12 @@ struct WindTrackingState {
 
 class MotorSensorController {
 public:
+    // I2C bus configuration (single source of truth, also used by setup() and bus recovery)
+    static constexpr int I2C_SDA_PIN = 7;
+    static constexpr int I2C_SCL_PIN = 6;
+    static constexpr uint32_t I2C_CLOCK_HZ = 100000;   // 100 kHz
+    static constexpr uint16_t I2C_TIMEOUT_MS = 50;     // per-transaction timeout (Arduino-ESP32 default)
+
     // Constructor
     MotorSensorController(Preferences& prefs, INA219Manager& ina219Manager, Logger& logger);
 
@@ -128,7 +134,7 @@ public:
     // Calibration and special functions
     void activateCalMode(bool on);
     void calMoveMotor(const char* runTimeStr, const char* axis);
-    void calibrate_elevation();
+    bool calibrate_elevation();  // false if not in cal mode or the EL sensor is in hold
     void playOdeToJoy();
 
     // Wind safety methods
@@ -150,8 +156,6 @@ public:
     int convertSpeedToPercentage(float speed, int minSpeed);
     void handleCalibrationMode();
     void handleOscillationDetection();
-    void updateI2CErrorCounter(int i2c_addr);
-    void resetI2CErrorCounter(int i2c_addr);
 
     // Motor control state
     std::atomic<bool> setPointState_az = false;
@@ -228,8 +232,25 @@ public:
     std::atomic<bool> badAngleFlag = false;
     std::atomic<bool> overPowerFault = false;
     std::atomic<bool> lowVoltageFault = false;
+    // Live (non-latching) "sensor hold" state per axis: true while the angle sensor
+    // cannot be read reliably over I2C. The axis motor is stopped while held and
+    // resumes automatically once SENSOR_RECOVERY_READS consecutive good reads arrive.
     std::atomic<bool> i2cErrorFlag_az = false;
     std::atomic<bool> i2cErrorFlag_el = false;
+    // Diagnostics: total failed/rejected angle reads per axis (incl. in-window outliers
+    // discarded by the median-of-3) and I2C bus recoveries since boot
+    std::atomic<uint32_t> i2cErrorCount_az{0};
+    std::atomic<uint32_t> i2cErrorCount_el{0};
+    std::atomic<uint32_t> i2cBusRecoveries{0};
+    std::atomic<uint32_t> azAddressRepairs{0};   // AS5600L found at a strayed address and restored to 0x40
+    uint32_t getIna219ErrorCount() const { return ina219Manager.getReadErrorCount(); }
+    bool isIna219Available() const { return ina219Manager.isSensorAvailable(); }
+    // Per-axis "sensor ready": STATUS register read successfully (magnet checked) and
+    // no sensor hold. Until ready, the axis is stopped and its placeholder angle is
+    // not used for unwind tracking, EL bounds checks or EL tare. Set last, after the
+    // axis' start-up (incl. a deferred EL start angle) is complete.
+    std::atomic<bool> azSensorReady{false};
+    std::atomic<bool> elSensorReady{false};
 
 
     // Motor speed configuration
@@ -261,7 +282,39 @@ private:
     static constexpr int MAX_EL_SPEED = 0;
 
     static constexpr int _numAvg = 10;              // Sensor averaging samples
-    static constexpr uint8_t MAX_CONSECUTIVE_ERRORS = 5;
+
+    // Sensor hold / I2C recovery constants
+    static constexpr unsigned long SENSOR_STALE_HOLD_MS = 60;            // no valid read for this long -> hold axis
+    static constexpr uint8_t SENSOR_RECOVERY_READS = 10;                 // consecutive good reads to leave hold
+    static constexpr unsigned long SENSOR_HOLD_LOG_INTERVAL_MS = 5000;   // repeat warning while held
+    static constexpr unsigned long I2C_BUS_RECOVERY_FIRST_MS = 2000;     // hold duration before first bus recovery
+    static constexpr unsigned long I2C_BUS_RECOVERY_INTERVAL_MS = 10000; // min time between bus recoveries
+    static constexpr unsigned long SENSOR_HOLD_PROBE_MS = 200;           // read interval while held and failing
+
+    // Strayed AS5600L (AZ) address scan / repair
+    static constexpr uint8_t AS5600L_REG_I2CADDR = 0x20;     // I2CADDR, 7-bit address in bits 7:1
+    static constexpr uint8_t AS5600L_REG_I2CUPDT = 0x21;     // I2CUPDT, I2CSTRB in bits 7:1
+    static constexpr uint8_t AZ_SCAN_HOME_PROBES = 3;
+    static constexpr uint8_t AZ_SCAN_PROBES_PER_TICK = 4;
+    static constexpr unsigned long AZ_SCAN_TICK_BUDGET_US = 1500;  // stop a chunk once this is used
+    static constexpr uint16_t AZ_SCAN_XFER_TIMEOUT_MS = 3;         // Wire timeout during scan chunks
+    static constexpr uint32_t AZ_SCAN_MUTEX_WAIT_MS = 2;           // skip the chunk if the bus is busy
+    static constexpr unsigned long AZ_SCAN_LOG_INTERVAL_MS = 60000;
+    static constexpr uint8_t AZ_SCAN_MAX_RESPONDERS = 8;
+    static constexpr uint8_t AZ_SCAN_CONTROL_PROBES = 3;     // EL sensor positive-control probes
+    // Extra identification of a responder at 0x00 (read-only AS5600 registers)
+    static constexpr uint8_t AS5600_REG_STATUS = 0x0B;
+    static constexpr uint8_t AS5600_REG_RAW_ANGLE = 0x0C;    // 0x0C/0x0D, 12-bit
+    static constexpr uint8_t AS5600_REG_AGC = 0x1A;
+    enum AzZeroItem : uint8_t { AZZ_ADDR, AZZ_STATUS, AZZ_RAW, AZZ_AGC, AZZ_ITEMS };
+
+    // Deferred sensor start-up constants
+    static constexpr int MAGNET_CHECK_BOOT_ATTEMPTS = 10;              // 3 confirming reads + retries
+    static constexpr uint8_t STATUS_CONFIRM_READS = 3;                 // identical STATUS reads required
+    static constexpr uint32_t MAGNET_CHECK_BOOT_MUTEX_MS = 1000;
+    static constexpr uint32_t MAGNET_CHECK_RUNTIME_MUTEX_MS = 50;      // control task: don't block long
+    static constexpr unsigned long SENSOR_STATUS_RETRY_MS = 100;       // per-axis deferred STATUS read rate
+    static constexpr unsigned long SENSOR_NOT_READY_LOG_INTERVAL_MS = 5000;
 
 
     // Wind tracking constants
@@ -291,6 +344,8 @@ private:
     // EMA angle filter constants
     static constexpr float ANGLE_EMA_ALPHA = 0.3f;            // EMA weight for new sample
     static constexpr float ANGLE_JUMP_THRESHOLD = 5.0f;       // degrees — reject readings beyond this
+    static constexpr float ANGLE_OUTLIER_DEG = 1.0f;          // newest vs median-of-3 beyond this counts as an outlier (diagnostic)
+    static constexpr float ANGLE_SEED_AGREE_DEG = 1.0f;       // 3 readings must agree within this to seed the filter
 
     // Direction lock constants
     static constexpr float DIR_LOCK_JUMP_THRESHOLD = 10.0f;   // deg — clear direction on jumps
@@ -337,7 +392,9 @@ private:
         // Shared with other tasks (pointers to existing class-level atomics)
         std::atomic<bool>* setPointState = nullptr;
         std::atomic<bool>* isMotorLatched = nullptr;
-        std::atomic<bool>* i2cErrorFlag = nullptr;
+        std::atomic<bool>* i2cErrorFlag = nullptr;      // sensor hold active
+        std::atomic<uint32_t>* i2cErrorCount = nullptr; // total failed/rejected reads
+        std::atomic<bool>* sensorReady = nullptr;       // azSensorReady / elSensorReady
         volatile float* setpoint = nullptr;
         volatile double* error = nullptr;
         volatile float* correctedAngle = nullptr;
@@ -349,8 +406,27 @@ private:
         unsigned long dirLockLastUpdate = 0;
         int dirLockChangeCount = 0;
 
-        // I2C
-        uint8_t consecutiveI2cErrors = 0;
+        // Sensor health / hold (mutated only under _getAngleMutex in readFilteredAngle)
+        unsigned long lastGoodReadMs = 0;
+        uint8_t goodStreak = 0;          // consecutive good reads while held (saturating)
+        unsigned long holdStartMs = 0;
+        uint32_t holdFailedReads = 0;
+        unsigned long lastHoldLogMs = 0;
+        unsigned long lastAttemptMs = 0;     // last bus read attempt (hold probe throttle)
+        bool lastAttemptOk = true;           // last attempt was a successful read (good or seeding)
+
+        // Last 3 raw readings that passed I2C + top-nibble (+ jump window once the
+        // filter is initialized). Ring buffer; mutated only under _getAngleMutex.
+        float rawHist[3] = {0.0f, 0.0f, 0.0f};
+        uint8_t rawHistCount = 0;
+        uint8_t rawHistNext = 0;             // index of the slot the next reading goes to
+
+        // Deferred sensor start-up (begin() / control task only)
+        bool magnetChecked = false;          // STATUS register read successfully (confirmed)
+        unsigned long lastStatusTryMs = 0;   // last deferred STATUS read attempt
+        unsigned long lastNotReadyWarnMs = 0;
+        int statusLast = -999;               // last STATUS byte read (deferred confirmation)
+        uint8_t statusStreak = 0;            // consecutive identical successful STATUS reads
 
         // EMA angle filter state
         float filteredAngleX = 0.0f;  // cos component of EMA
@@ -446,6 +522,22 @@ private:
     // Over-power fault timing
     static constexpr unsigned long OVER_POWER_FAULT_MS = 1000;  // must exceed threshold for 1s
     unsigned long _overPowerStartTime = 0;
+    bool isAxisDriven(bool azimuth);                           // motor commanded to run (not latched/faulted/held)
+    int powerThresholdFor(bool azActive, bool elActive);
+
+    // Power/voltage check gating: skip new power/voltage fault detection while the
+    // I2C bus is suspect (recent sensor hold) or the INA219 data is stale
+    static constexpr unsigned long POWER_CHECK_SETTLE_MS = 2000;        // after last sensor hold
+    static constexpr unsigned long POWER_DATA_MAX_AGE_MS = 1000;        // max age of last valid INA219 sample
+    static constexpr unsigned long POWER_STALE_LOG_INTERVAL_MS = 10000;
+    std::atomic<unsigned long> _lastSensorHoldMs{0};  // set by control task while any axis is held
+    std::atomic<bool> _sensorHoldSeen{false};
+    unsigned long _lastPowerStaleLogMs = 0;           // safety task only
+    bool _powerStaleLogged = false;                   // safety task only
+    bool _ina219MotionBlockLogged = false;            // safety task only
+
+    // EL start angle deferred until the EL sensor answers (no stored el_cal at boot)
+    bool _elStartAnglePending = false;                // begin() / control task only
     int _overPowerFaultValue = 0;            // threshold value at time of detection
     const char* _overPowerFaultLabel = "";    // "AZ"/"EL"/"TOTAL" at time of detection
 
@@ -461,6 +553,39 @@ private:
     unsigned long _oscillationTimerStart = 0;
     int _oscillationCount = 0;
     bool _oscillationTimerActive = false;
+
+    // I2C bus recovery bookkeeping (control task only)
+    unsigned long _azHoldSeenMs = 0;           // when control task first saw the current AZ hold (0 = not held)
+    unsigned long _elHoldSeenMs = 0;           // same for EL
+    unsigned long _lastBusRecoveryMs = 0;
+    bool _busRecoveryAttempted = false;        // at least one recovery since boot
+
+    // Strayed AZ address scan state machine (control task only)
+    enum AzScanState : uint8_t { AZSCAN_IDLE, AZSCAN_HOME, AZSCAN_SWEEP, AZSCAN_IDENTIFY, AZSCAN_IDENTIFY_ZERO, AZSCAN_VERIFY };
+    AzScanState _azScanState = AZSCAN_IDLE;
+    uint8_t _azScanHomeProbes = 0;
+    uint8_t _azScanCtrlProbes = 0;         // EL positive-control probes this scan
+    bool _azScanCtrlOk = false;            // EL sensor ACKed the control probe this scan
+    unsigned long _azScanCtrlFailLogMs = 0;
+    bool _azScanCtrlFailLogged = false;
+    bool _azScanZeroAck = false;           // 0x00 ACKed the sweep probe this scan
+    uint8_t _azScanZeroStage = 0;          // next AzZeroItem to read (one per tick)
+    uint8_t _azScanZeroBytes[AZZ_ITEMS][2][2] = {};  // [item][read][byte]
+    bool _azScanZeroReadOk[AZZ_ITEMS][2] = {};
+    uint8_t _azScanNextAddr = 0;
+    uint8_t _azScanResponders[AZ_SCAN_MAX_RESPONDERS] = {0};
+    uint8_t _azScanRespRegs[AZ_SCAN_MAX_RESPONDERS][2] = {{0}};
+    bool _azScanRespRegsOk[AZ_SCAN_MAX_RESPONDERS] = {false};
+    uint8_t _azScanResponderCount = 0;     // stored responders (<= AZ_SCAN_MAX_RESPONDERS)
+    uint8_t _azScanResponderTotal = 0;     // all responders seen
+    uint8_t _azScanIdentifyIdx = 0;
+    uint8_t _azScanRepairAddr = 0;
+    unsigned long _azScanLastStartMs = 0;
+    bool _azScanEverStarted = false;
+    unsigned long _azScanAckLogMs = 0;
+    bool _azScanAckLogged = false;
+    unsigned long _azScanNotFoundLogMs = 0;
+    bool _azScanNotFoundLogged = false;
 
     // Force-stop (brief motor halt before setpoint change)
     std::atomic<unsigned long> _forceStopUntil{0};
@@ -536,8 +661,21 @@ private:
 
     // Sensor interface methods
     float readFilteredAngle(int i2c_addr, AxisState& axis);
+    static void pushRawHistory(AxisState& axis, float deg);  // caller holds _getAngleMutex
     float ReadRawAngle(int i2c_addr);
+    int readMagnetStatusOnce(int i2c_addr, uint32_t mutexWaitMs);
     int checkMagnetPresence(int i2c_addr);
+    bool applyMagnetStatus(AxisState& axis, int magnetStatus);
+    void serviceI2CBusRecovery();
+    void serviceAzAddressScan(unsigned long now);
+    bool i2cProbe(uint8_t addr);                                     // caller holds _i2cMutex
+    bool readAs5600lAddrRegs(uint8_t addr, uint8_t out[2]);          // caller holds _i2cMutex
+    bool scanReadRegs(uint8_t addr, uint8_t reg, uint8_t* out, uint8_t n);  // caller holds _i2cMutex
+    bool azZeroItemValid(uint8_t item) const;
+    bool writeAs5600lAddrReg(uint8_t addr, uint8_t reg, uint8_t value);  // caller holds _i2cMutex
+    void serviceDeferredSensorInit(float degAngleAz, float degAngleEl);
+    void serviceDeferredAxis(AxisState& axis, float degAngle, unsigned long now);
+    bool isAxisMotionBlocked(const AxisState& axis) const;
 
 
     // Utility methods

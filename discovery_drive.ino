@@ -37,9 +37,7 @@
 // Firmware version
 const char* FIRMWARE_VERSION = "2.1.0";
 
-// i2c PIN Settings
-const int _SDA_PIN = 7;
-const int _SCL_PIN = 6;
+// I2C pins/clock/timeout are defined in MotorSensorController (motor_controller.h)
 const int _SERIAL_BAUD = 19200;
 
 // EEPROM Memory
@@ -91,9 +89,9 @@ void setup() {
   }
 
   // Initialize i2c
-  Wire.begin(_SDA_PIN, _SCL_PIN); //Start i2C  
-	Wire.setClock(250000L); // 250kHz
-  Wire.setTimeOut(3000); // 3 second timeout for I2C operations
+  Wire.begin(MotorSensorController::I2C_SDA_PIN, MotorSensorController::I2C_SCL_PIN,
+             MotorSensorController::I2C_CLOCK_HZ);  // 100 kHz
+  Wire.setTimeOut(MotorSensorController::I2C_TIMEOUT_MS);  // 50 ms per-transaction timeout
 
   // Init logger
   logger.begin();
@@ -258,7 +256,13 @@ void ControlMotors(void *pvParameters){
   for(;;)
   {
     motorSensorCtrl.runControlLoop();
-    vTaskDelayUntil(&xLastWakeTime, xFrequency);
+    if (xTaskDelayUntil(&xLastWakeTime, xFrequency) == pdFALSE) {
+      // Overran (e.g. slow I2C during a sensor outage): don't run back-to-back to
+      // catch up. Resync and yield a tick so lower-priority tasks (incl. the INA219
+      // reader, which shares the I2C mutex) always get to run.
+      xLastWakeTime = xTaskGetTickCount();
+      vTaskDelay(1);
+    }
   }
 }
 

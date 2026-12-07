@@ -41,6 +41,34 @@ MotorSensorController::MotorSensorController(Preferences& prefs, INA219Manager& 
 }
 
 void MotorSensorController::begin() {
+    // Initialize per-axis configs and wire AxisState pointers FIRST: readFilteredAngle()
+    // (called below to settle the angle filter) dereferences these pointers.
+    _azCfg = { _pwm_pin_az, _ccw_pin_az, _az_hall_i2c_addr,
+               &P_az, &I_az, &D_az, &MIN_AZ_SPEED, &_MIN_AZ_TOLERANCE,
+               EMERGENCY_STOW_P_AZ, /*isAzimuth=*/true, /*invertDir=*/false };
+    _elCfg = { _pwm_pin_el, _ccw_pin_el, _el_hall_i2c_addr,
+               &P_el, &I_el, &D_el, &MIN_EL_SPEED, &_MIN_EL_TOLERANCE,
+               EMERGENCY_STOW_P_EL, /*isAzimuth=*/false, /*invertDir=*/false };
+
+    // Wire AxisState pointers to existing class-level members
+    _az.setPointState   = &setPointState_az;
+    _az.isMotorLatched  = &_isAzMotorLatched;
+    _az.i2cErrorFlag    = &i2cErrorFlag_az;
+    _az.i2cErrorCount   = &i2cErrorCount_az;
+    _az.sensorReady     = &azSensorReady;
+    _az.setpoint        = &_setpoint_az;
+    _az.error           = &_error_az;
+    _az.correctedAngle  = &_correctedAngle_az;
+
+    _el.setPointState   = &setPointState_el;
+    _el.isMotorLatched  = &_isElMotorLatched;
+    _el.i2cErrorFlag    = &i2cErrorFlag_el;
+    _el.i2cErrorCount   = &i2cErrorCount_el;
+    _el.sensorReady     = &elSensorReady;
+    _el.setpoint        = &_setpoint_el;
+    _el.error           = &_error_el;
+    _el.correctedAngle  = &_correctedAngle_el;
+
     // Load configuration parameters from preferences
     P_el = _preferences.getInt("P_el", 100);
     P_az = _preferences.getInt("P_az", 50);
@@ -98,23 +126,16 @@ void MotorSensorController::begin() {
     delay(500);
     int el_magnetStatus = checkMagnetPresence(_el_hall_i2c_addr);
 
-    // Log magnet status
-    _logger.info("AZ Magnet Detected (MD): " + String((az_magnetStatus & 32) > 0));
-    _logger.info("AZ Magnet Too Weak (ML): " + String((az_magnetStatus & 16) > 0));
-    _logger.info("AZ Magnet Too Strong (MH): " + String((az_magnetStatus & 8) > 0));
-    _logger.info("EL Magnet Detected (MD): " + String((el_magnetStatus & 32) > 0));
-    _logger.info("EL Magnet Too Weak (ML): " + String((el_magnetStatus & 16) > 0));
-    _logger.info("EL Magnet Too Strong (MH): " + String((el_magnetStatus & 8) > 0));
-
-    // Set magnet fault flags
-    if ((az_magnetStatus & 32) == 0) {
-        _logger.error("NO AZ MAGNET DETECTED!");
-        magnetFault = true;
+    // Log magnet status and latch magnetFault if no magnet. An unreadable sensor
+    // (I2C failure) is NOT a fault: the axis stays not-ready (stopped) and its
+    // start-up completes in serviceDeferredSensorInit() once the sensor answers.
+    if (!applyMagnetStatus(_az, az_magnetStatus)) {
+        _logger.warn("AZ SENSOR NOT RESPONDING ON I2C (0x" + String(_az_hall_i2c_addr, HEX) +
+                     ") - AZ held until it responds");
     }
-    
-    if ((el_magnetStatus & 32) == 0) {
-        _logger.error("NO EL MAGNET DETECTED!");
-        magnetFault = true;
+    if (!applyMagnetStatus(_el, el_magnetStatus)) {
+        _logger.warn("EL SENSOR NOT RESPONDING ON I2C (0x" + String(_el_hall_i2c_addr, HEX) +
+                     ") - EL held until it responds");
     }
 
     // Initialize azimuth positioning — run EMA filter multiple times to settle
@@ -133,10 +154,30 @@ void MotorSensorController::begin() {
         degAngleEl = readFilteredAngle(_el_hall_i2c_addr, _el);
         delayMicroseconds(100);
     }
-    setElStartAngle(_preferences.getFloat("el_cal", degAngleEl));
+    // Ready = STATUS confirmed, no sensor hold, and the angle filter seeded (seeding
+    // needs 3 agreeing reads, so hold clear alone does not imply a valid angle).
+    // angleFilterInitialized is read outside _getAngleMutex: before an axis is ready
+    // only begin()/the control task call readFilteredAngle() for it (EL tare refuses
+    // while not ready), and the flag never goes back to false.
+    bool azReadyAtBoot = _az.magnetChecked && !i2cErrorFlag_az.load() && _az.angleFilterInitialized;
+    bool elReadyAtBoot = _el.magnetChecked && !i2cErrorFlag_el.load() && _el.angleFilterInitialized;
 
-    _logger.info("EL START ANGLE: " + String(getElStartAngle()));
+    if (elReadyAtBoot || _preferences.isKey("el_cal")) {
+        setElStartAngle(_preferences.getFloat("el_cal", degAngleEl));
+        _logger.info("EL START ANGLE: " + String(getElStartAngle()));
+    } else {
+        // No stored tare and no valid EL reading: don't persist a bogus start angle;
+        // use the first valid reading once EL becomes ready (same as a normal boot)
+        _elStartAnglePending = true;
+        _logger.warn("EL START ANGLE: pending - will be set from the first valid EL reading");
+    }
     setCorrectedAngleEl(correctAngle(getAdjustedElStartAngle(), degAngleEl));
+
+    unsigned long bootMs = millis();
+    _az.lastNotReadyWarnMs = bootMs;
+    _el.lastNotReadyWarnMs = bootMs;
+    azSensorReady = azReadyAtBoot;
+    elSensorReady = elReadyAtBoot;
 
     // Set home position (flip-mode aware so the dish doesn't slew to the wrong axis
     // pose at boot when flip mode was persisted on)
@@ -145,29 +186,6 @@ void MotorSensorController::begin() {
 
     // Initialize manual setpoint time
     _lastManualSetpointTime = millis();
-
-    // Initialize per-axis configs
-    _azCfg = { _pwm_pin_az, _ccw_pin_az, _az_hall_i2c_addr,
-               &P_az, &I_az, &D_az, &MIN_AZ_SPEED, &_MIN_AZ_TOLERANCE,
-               EMERGENCY_STOW_P_AZ, /*isAzimuth=*/true, /*invertDir=*/false };
-    _elCfg = { _pwm_pin_el, _ccw_pin_el, _el_hall_i2c_addr,
-               &P_el, &I_el, &D_el, &MIN_EL_SPEED, &_MIN_EL_TOLERANCE,
-               EMERGENCY_STOW_P_EL, /*isAzimuth=*/false, /*invertDir=*/false };
-
-    // Wire AxisState pointers to existing class-level members
-    _az.setPointState   = &setPointState_az;
-    _az.isMotorLatched  = &_isAzMotorLatched;
-    _az.i2cErrorFlag    = &i2cErrorFlag_az;
-    _az.setpoint        = &_setpoint_az;
-    _az.error           = &_error_az;
-    _az.correctedAngle  = &_correctedAngle_az;
-
-    _el.setPointState   = &setPointState_el;
-    _el.isMotorLatched  = &_isElMotorLatched;
-    _el.i2cErrorFlag    = &i2cErrorFlag_el;
-    _el.setpoint        = &_setpoint_el;
-    _el.error           = &_error_el;
-    _el.correctedAngle  = &_correctedAngle_el;
 }
 
 // =============================================================================
@@ -211,13 +229,21 @@ void MotorSensorController::runControlLoop() {
     float degAngleAz = readFilteredAngle(_az_hall_i2c_addr, _az);
     setCorrectedAngleAz(correctAngle(getAdjustedAzStartAngle(), degAngleAz));
 
-    if (!calMode) {
+    // Skip unwind tracking until AZ has a real reading: a placeholder angle could
+    // register a false 180° crossing and corrupt the persisted needs_unwind
+    if (!calMode && azSensorReady.load()) {
         calcIfNeedsUnwind(getCorrectedAngleAz());
     }
 
     // Read and process elevation angle (single read + EMA filter)
     float degAngleEl = readFilteredAngle(_el_hall_i2c_addr, _el);
     setCorrectedAngleEl(correctAngle(getAdjustedElStartAngle(), degAngleEl));
+
+    // Reset the I2C bus if a sensor has been unreadable for a sustained period
+    serviceI2CBusRecovery();
+
+    // Complete start-up of any axis whose sensor did not answer at boot
+    serviceDeferredSensorInit(degAngleAz, degAngleEl);
 
     // Get current setpoints and update flags
     float current_setpoint_az = getSetPointAz();
@@ -328,22 +354,15 @@ void MotorSensorController::runSafetyLoop() {
         hasNewErrors = true;
     }
 
-    if (i2cErrorFlag_az) {
-        global_fault = true;
-        errorText += "Communications error in AZ i2c communications.\n";
-        hasNewErrors = true;
-    }
-
-    if (i2cErrorFlag_el) {
-        global_fault = true;
-        errorText += "Communications error in EL i2c communications.\n";
-        hasNewErrors = true;
-    }
+    // I2C sensor errors are intentionally NOT faults: the affected axis is held
+    // (motor stopped) in actuateMotor() and resumes automatically when reads recover.
 
     // Check elevation bounds (if not in calibration mode)
     if (!calMode) {
         float currentEl = getCorrectedAngleEl();
-        if ((currentEl > 100 && currentEl < (_extendedElEnabled ? 250 : 350)) || isnan(currentEl)) {
+        // Only check once EL has a real reading (the placeholder angle can sit in the forbidden range)
+        if (elSensorReady.load() &&
+            ((currentEl > 100 && currentEl < (_extendedElEnabled ? 250 : 350)) || isnan(currentEl))) {
             outOfBoundsFault = true;
         }
 
@@ -368,12 +387,52 @@ void MotorSensorController::runSafetyLoop() {
         }
     }
 
+    // Motors are held (non-latching) while the INA219 is unavailable, except in wind stow.
+    // The block itself is applied in isAxisMotionBlocked(); only log transitions here.
+    bool ina219MotionBlock = !ina219Manager.isSensorAvailable() && !_windStowActive;
+    if (ina219MotionBlock != _ina219MotionBlockLogged) {
+        _ina219MotionBlockLogged = ina219MotionBlock;
+        if (ina219MotionBlock) {
+            _logger.warn("INA219 power monitor unavailable - motors held until it responds");
+        } else {
+            _logger.info("INA219 motor hold cleared - motor motion enabled");
+        }
+    }
+
     // Skip power and voltage checks during emergency wind stow
     if (!_windStowActive) {
         // Check power consumption (only when NOT in emergency wind stow)
         // Must exceed threshold continuously for OVER_POWER_FAULT_MS before faulting
         float powerValue = ina219Manager.getPower();
-        int activePowerThreshold = getActivePowerThreshold();
+        bool azActive = isAxisDriven(true);
+        bool elActive = isAxisDriven(false);
+        int activePowerThreshold = powerThresholdFor(azActive, elActive);
+
+        // Don't evaluate new power/voltage faults on untrusted data: while every
+        // driven axis is stopped by a sensor hold (and for a settle time after it
+        // clears, so the INA219 averages refresh), or when the INA219 has produced
+        // no valid sample recently. If one axis is held but the other is driven,
+        // keep jam protection for the driven axis.
+        bool anyHold = i2cErrorFlag_az.load() || i2cErrorFlag_el.load();
+        unsigned long lastHoldMs = _lastSensorHoldMs.load();
+        bool holdRecent = _sensorHoldSeen.load() && (millis() - lastHoldMs < POWER_CHECK_SETTLE_MS);
+        bool busSuspect = holdRecent && (!anyHold || (!azActive && !elActive));
+        bool dataStale = !ina219Manager.isDataFresh(POWER_DATA_MAX_AGE_MS);
+        bool powerChecksSuspended = busSuspect || dataStale;
+
+        if (dataStale) {
+            unsigned long nowMs = millis();
+            if (!_powerStaleLogged || nowMs - _lastPowerStaleLogMs >= POWER_STALE_LOG_INTERVAL_MS) {
+                _powerStaleLogged = true;
+                _lastPowerStaleLogMs = nowMs;
+                if (!ina219Manager.isSensorAvailable()) {
+                    _logger.warn("Power/voltage monitoring paused: INA219 not responding");
+                } else {
+                    _logger.warn("Power/voltage monitoring paused: INA219 has returned no valid sample for " +
+                                 String(ina219Manager.getMsSinceValidSample()) + " ms");
+                }
+            }
+        }
 
         if (_overPowerBackoff) {
             // Axes are backing off before we throw the fault
@@ -392,14 +451,17 @@ void MotorSensorController::runSafetyLoop() {
                 _overPowerBackoffEl = false;
                 overPowerFault = true;
             }
+        } else if (overPowerFault) {
+            // Already latched — don't re-run detection (would restart the backoff every pass)
+            _overPowerStartTime = 0;
+        } else if (powerChecksSuspended) {
+            _overPowerStartTime = 0;
         } else {
             if (powerValue > activePowerThreshold) {
                 if (_overPowerStartTime == 0) {
                     _overPowerStartTime = millis();
                 } else if (millis() - _overPowerStartTime >= OVER_POWER_FAULT_MS) {
                     // Sustained over-power detected — capture which threshold was exceeded
-                    bool azActive = setPointState_az.load() && !_isAzMotorLatched.load() && !global_fault.load();
-                    bool elActive = setPointState_el.load() && !_isElMotorLatched.load() && !global_fault.load();
                     _overPowerFaultValue = activePowerThreshold;
                     if (azActive && elActive) _overPowerFaultLabel = "TOTAL";
                     else if (azActive) _overPowerFaultLabel = "AZ";
@@ -469,7 +531,7 @@ void MotorSensorController::runSafetyLoop() {
 
         // Check voltage level (only when NOT in emergency wind stow)
         float loadVoltageValue = ina219Manager.getLoadVoltage();
-        if (loadVoltageValue < getMinVoltageThreshold()) lowVoltageFault = true;
+        if (!powerChecksSuspended && loadVoltageValue < getMinVoltageThreshold()) lowVoltageFault = true;
 
         if (lowVoltageFault) {
             global_fault = true;
@@ -1051,6 +1113,19 @@ void MotorSensorController::setSetPointElInternal(float value) {
 // =============================================================================
 
 void MotorSensorController::actuateMotor(const AxisConfig& cfg, AxisState& axis, int minSpeed, float dt) {
+    // Motion blocked (sensor hold, sensor not ready, or no power monitor): stop this
+    // axis and reset the PID/ramp state so it re-ramps softly once unblocked. Latch,
+    // setpoint, direction lock and Kalman state are left untouched.
+    if (isAxisMotionBlocked(axis)) {
+        setPWM(cfg.pwmPin, 255);
+        axis.currentSpeed = minSpeed;
+        axis.prevPidOutput = 0.0;
+        axis.errorIntegral = 0.0;
+        axis.filteredDTerm = 0.0;
+        axis.prevRawError = getAxisError(axis);
+        return;
+    }
+
     // During emergency wind stow, lock EL motor once it has homed
     if (_windStowActive && !cfg.isAzimuth) {
         if (axis.isMotorLatched->load() || !axis.setPointState->load()) {
@@ -1155,7 +1230,8 @@ MotorSensorController::SpeedResult MotorSensorController::calculateTargetSpeed(
 void MotorSensorController::applyMotorOutput(const AxisConfig& cfg, AxisState& axis,
                                               int targetSpeed, double error, int minSpeed) {
     // Normal motor control
-    if (axis.setPointState->load() && !global_fault && !axis.isMotorLatched->load()) {
+    if (axis.setPointState->load() && !global_fault && !axis.isMotorLatched->load() &&
+        !isAxisMotionBlocked(axis)) {
         axis.currentSpeed = targetSpeed;
         setPWM(cfg.pwmPin, targetSpeed);
     } else {
@@ -1352,7 +1428,48 @@ void MotorSensorController::calcIfNeedsUnwind(float correctedAngle_az) {
 // SENSOR READING AND I2C COMMUNICATION (unchanged from original)
 // =============================================================================
 
+// Signed shortest angular difference a - b in degrees, in (-180, 180]. Wrap-safe
+// (same atan2 form as the jump filter): no arithmetic on raw degrees across 0/360.
+static float angleDiffDeg(float aDeg, float bDeg) {
+    float d = (aDeg - bDeg) * PI / 180.0f;
+    return atan2f(sinf(d), cosf(d)) * 180.0f / PI;
+}
+
+static float median3(float a, float b, float c) {
+    return fmaxf(fminf(a, b), fminf(fmaxf(a, b), c));
+}
+
+void MotorSensorController::pushRawHistory(AxisState& axis, float deg) {
+    axis.rawHist[axis.rawHistNext] = deg;
+    axis.rawHistNext = (axis.rawHistNext + 1) % 3;
+    if (axis.rawHistCount < 3) axis.rawHistCount++;
+}
+
 float MotorSensorController::readFilteredAngle(int i2c_addr, AxisState& axis) {
+    // Quieter bus while failing: while the axis is held and its last attempt was not
+    // a successful read, attempt a read at most every SENSOR_HOLD_PROBE_MS. Skipped
+    // calls are neutral (no bus traffic, no error count, no hold change, no log) and
+    // return the previous angle. Decided under _getAngleMutex (calibrate_elevation()
+    // can call this from another task); the attempt time is reserved before the read.
+    if (_getAngleMutex == NULL || xSemaphoreTake(_getAngleMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        _logger.error("Failed to take mutex in readFilteredAngle");
+        badAngleFlag = true;
+        return 0;
+    }
+    unsigned long attemptMs = millis();
+    if (axis.i2cErrorFlag->load() && !axis.lastAttemptOk &&
+        (attemptMs - axis.lastAttemptMs) < SENSOR_HOLD_PROBE_MS) {
+        float prev = 0.0f;
+        if (axis.angleFilterInitialized) {
+            prev = atan2f(axis.filteredAngleY, axis.filteredAngleX) * 180.0f / PI;
+            if (prev < 0) prev += 360.0f;
+        }
+        xSemaphoreGive(_getAngleMutex);
+        return prev;
+    }
+    axis.lastAttemptMs = attemptMs;
+    xSemaphoreGive(_getAngleMutex);
+
     // Do I2C read OUTSIDE the filter mutex — I2C bus has its own _i2cMutex protection.
     // This prevents the control loop from holding _getAngleMutex for the entire I2C
     // transaction (~50ms worst case), which was causing web handler timeouts on tare.
@@ -1364,53 +1481,144 @@ float MotorSensorController::readFilteredAngle(int i2c_addr, AxisState& axis) {
         return 0;
     }
 
+    unsigned long now = millis();
+    float result = 0.0f;          // returned angle (previous filtered angle on a bad read)
+    bool readOk = false;          // read accepted into the filter
+    bool neutral = false;         // seeding: fewer than 3 readings yet — no effect on hold state
+    bool jumpRejected = false;    // read succeeded on I2C but was rejected by the jump filter
+
     if (rawAngle == -999) {
-        // I2C read failed — return previous filtered angle
-        xSemaphoreGive(_getAngleMutex);
-        if (!axis.angleFilterInitialized) {
-            return 0;
+        // I2C read failed — return previous filtered angle (history is kept)
+        if (axis.angleFilterInitialized) {
+            result = atan2f(axis.filteredAngleY, axis.filteredAngleX) * 180.0f / PI;
+            if (result < 0) result += 360.0f;
         }
-        float prevDeg = atan2f(axis.filteredAngleY, axis.filteredAngleX) * 180.0f / PI;
-        if (prevDeg < 0) prevDeg += 360.0f;
-        return prevDeg;
+    } else if (!axis.angleFilterInitialized) {
+        // Seeding: require 3 consecutive readings that agree, so a single ACKed
+        // garbage read can't seed the filter (which would then reject every real
+        // reading as a jump and hold the axis forever)
+        pushRawHistory(axis, rawAngle);
+        if (axis.rawHistCount < 3) {
+            neutral = true;  // return the 0 placeholder
+        } else {
+            float h0 = axis.rawHist[0], h1 = axis.rawHist[1], h2 = axis.rawHist[2];
+            float d10 = angleDiffDeg(h1, h0);   // all wrap-safe, relative to h0
+            float d20 = angleDiffDeg(h2, h0);
+            float spread = fmaxf(fmaxf(fabsf(d10), fabsf(d20)), fabsf(angleDiffDeg(h2, h1)));
+            if (spread <= ANGLE_SEED_AGREE_DEG) {
+                float seedRad = (h0 + median3(0.0f, d10, d20)) * PI / 180.0f;
+                axis.filteredAngleX = cosf(seedRad);
+                axis.filteredAngleY = sinf(seedRad);
+                axis.angleFilterInitialized = true;
+                result = atan2f(axis.filteredAngleY, axis.filteredAngleX) * 180.0f / PI;
+                if (result < 0) result += 360.0f;
+                readOk = true;
+            }
+            // else: readings disagree — bad read (window keeps sliding)
+        }
+    } else {
+        float rawRad = rawAngle * PI / 180.0f;
+
+        // Wraparound-safe jump rejection: compute shortest angular distance
+        float filteredRad = atan2f(axis.filteredAngleY, axis.filteredAngleX);
+        float diff = atan2f(sinf(rawRad - filteredRad), cosf(rawRad - filteredRad));
+        float diffDeg = diff * 180.0f / PI;
+
+        if (fabsf(diffDeg) > ANGLE_JUMP_THRESHOLD) {
+            // Reject wild reading — return previous filtered angle
+            jumpRejected = true;
+            result = filteredRad * 180.0f / PI;
+            if (result < 0) result += 360.0f;
+        } else {
+            // Median-of-3 in front of the EMA: an in-window garbage reading can't move
+            // the filtered angle. Diffs are taken against the current filtered angle.
+            pushRawHistory(axis, rawAngle);
+            float filteredDeg = filteredRad * 180.0f / PI;
+            float medianDiff = median3(angleDiffDeg(axis.rawHist[0], filteredDeg),
+                                       angleDiffDeg(axis.rawHist[1], filteredDeg),
+                                       angleDiffDeg(axis.rawHist[2], filteredDeg));
+            if (fabsf(diffDeg - medianDiff) > ANGLE_OUTLIER_DEG) {
+                axis.i2cErrorCount->fetch_add(1);  // diagnostic only; still a good read
+            }
+
+            // Apply EMA filter toward filtered + medianDiff
+            float targetRad = filteredRad + medianDiff * PI / 180.0f;
+            axis.filteredAngleX = ANGLE_EMA_ALPHA * cosf(targetRad) + (1.0f - ANGLE_EMA_ALPHA) * axis.filteredAngleX;
+            axis.filteredAngleY = ANGLE_EMA_ALPHA * sinf(targetRad) + (1.0f - ANGLE_EMA_ALPHA) * axis.filteredAngleY;
+
+            result = atan2f(axis.filteredAngleY, axis.filteredAngleX) * 180.0f / PI;
+            if (result < 0) result += 360.0f;
+            readOk = true;
+        }
     }
 
-    float rawRad = rawAngle * PI / 180.0f;
-    float x = cosf(rawRad);
-    float y = sinf(rawRad);
+    // Sensor health / hold state machine. Decide what to log here, but log only
+    // after releasing _getAngleMutex.
+    enum { HOLD_LOG_NONE, HOLD_LOG_ENTER, HOLD_LOG_STILL, HOLD_LOG_RECOVERED } holdLog = HOLD_LOG_NONE;
+    unsigned long holdElapsed = 0;
+    uint32_t holdFailed = 0;
 
-    // First reading: seed the filter directly
-    if (!axis.angleFilterInitialized) {
-        axis.filteredAngleX = x;
-        axis.filteredAngleY = y;
-        axis.angleFilterInitialized = true;
-        xSemaphoreGive(_getAngleMutex);
-        return rawAngle;
+    // A successful read (good, or a seeding read) ends the hold-probe throttle
+    axis.lastAttemptOk = readOk || neutral;
+
+    if (neutral) {
+        // Seeding in progress: no change to hold state, no error count, no log
+    } else if (readOk) {
+        axis.lastGoodReadMs = now;
+        if (axis.i2cErrorFlag->load()) {
+            if (axis.goodStreak < 255) axis.goodStreak++;
+            if (axis.goodStreak >= SENSOR_RECOVERY_READS) {
+                axis.i2cErrorFlag->store(false);
+                holdLog = HOLD_LOG_RECOVERED;
+                holdElapsed = now - axis.holdStartMs;
+                holdFailed = axis.holdFailedReads;
+            }
+        }
+    } else {
+        axis.goodStreak = 0;
+        axis.i2cErrorCount->fetch_add(1);
+        if (!axis.i2cErrorFlag->load()) {
+            // A single isolated failure does not hold: only hold once there has been
+            // no valid reading for SENSOR_STALE_HOLD_MS (or never a valid reading).
+            if (!axis.angleFilterInitialized || (now - axis.lastGoodReadMs) >= SENSOR_STALE_HOLD_MS) {
+                axis.i2cErrorFlag->store(true);
+                axis.holdStartMs = now;
+                axis.holdFailedReads = 1;
+                axis.lastHoldLogMs = now;
+                holdLog = HOLD_LOG_ENTER;
+            }
+        } else {
+            axis.holdFailedReads++;
+            if (now - axis.lastHoldLogMs >= SENSOR_HOLD_LOG_INTERVAL_MS) {
+                axis.lastHoldLogMs = now;
+                holdLog = HOLD_LOG_STILL;
+                holdElapsed = now - axis.holdStartMs;
+                holdFailed = axis.holdFailedReads;
+            }
+        }
     }
-
-    // Wraparound-safe jump rejection: compute shortest angular distance
-    float filteredRad = atan2f(axis.filteredAngleY, axis.filteredAngleX);
-    float diff = atan2f(sinf(rawRad - filteredRad), cosf(rawRad - filteredRad));
-    float diffDeg = diff * 180.0f / PI;
-
-    if (fabsf(diffDeg) > ANGLE_JUMP_THRESHOLD) {
-        // Reject wild reading
-        updateI2CErrorCounter(i2c_addr);
-        xSemaphoreGive(_getAngleMutex);
-        float prevDeg = filteredRad * 180.0f / PI;
-        if (prevDeg < 0) prevDeg += 360.0f;
-        return prevDeg;
-    }
-
-    // Apply EMA filter
-    axis.filteredAngleX = ANGLE_EMA_ALPHA * x + (1.0f - ANGLE_EMA_ALPHA) * axis.filteredAngleX;
-    axis.filteredAngleY = ANGLE_EMA_ALPHA * y + (1.0f - ANGLE_EMA_ALPHA) * axis.filteredAngleY;
-
-    float filteredDeg = atan2f(axis.filteredAngleY, axis.filteredAngleX) * 180.0f / PI;
-    if (filteredDeg < 0) filteredDeg += 360.0f;
 
     xSemaphoreGive(_getAngleMutex);
-    return filteredDeg;
+
+    if (holdLog != HOLD_LOG_NONE) {
+        const char* name = (&axis == &_az) ? "AZ" : "EL";
+        String mismatch;
+        if (jumpRejected) {
+            mismatch = "; sensor reads " + String(rawAngle, 2) + "° vs last valid " + String(result, 2) + "°";
+        }
+        if (holdLog == HOLD_LOG_ENTER) {
+            _logger.warn(String(name) + " position sensor unreadable (I2C) - holding " + name +
+                         " motor, will resume automatically" + mismatch);
+        } else if (holdLog == HOLD_LOG_STILL) {
+            _logger.warn(String(name) + " position sensor still unreadable after " + String(holdElapsed) +
+                         " ms (" + String(holdFailed) + " failed reads) - " + name + " motor held" + mismatch);
+        } else {
+            _logger.info(String(name) + " position sensor restored after " + String(holdElapsed) +
+                         " ms (" + String(holdFailed) + " failed reads) - resuming");
+        }
+    }
+
+    return result;
 }
 
 float MotorSensorController::ReadRawAngle(int i2c_addr) {
@@ -1421,93 +1629,613 @@ float MotorSensorController::ReadRawAngle(int i2c_addr) {
         return -999;  // I2C bus busy, skip this reading
     }
 
+    // Failures are not logged here (this runs every control tick); they are
+    // tracked and reported by the sensor hold logic in readFilteredAngle().
+    float result = -999;
+
     // Request angle data
     Wire.beginTransmission(i2c_addr);
     Wire.write(0x0C);
     byte error = Wire.endTransmission(false);
 
-    if (error != 0) {
-        if (_i2cMutex != NULL) xSemaphoreGive(_i2cMutex);
-        _logger.error("I2C error during transmission to sensor 0x" + String(i2c_addr, HEX) + ": " + String(error));
-        updateI2CErrorCounter(i2c_addr);
-        return -999;
-    }
+    if (error == 0) {
+        delayMicroseconds(25);
+        byte bytesReceived = Wire.requestFrom(i2c_addr, 2);
 
-    delayMicroseconds(25);
-    byte bytesReceived = Wire.requestFrom(i2c_addr, 2);
-
-    if (bytesReceived != 2) {
-        if (_i2cMutex != NULL) xSemaphoreGive(_i2cMutex);
-        _logger.error("I2C error: Requested 2 bytes but received " + String(bytesReceived) + " from 0x" + String(i2c_addr, HEX));
-        updateI2CErrorCounter(i2c_addr);
-        return -999;
-    }
-
-    // Wire.setTimeOut() already handles timeout - just check if data is available
-    if (Wire.available() >= 2) {
-        Wire.readBytes(buffer, 2);
-        if (_i2cMutex != NULL) xSemaphoreGive(_i2cMutex);
-        word rawAngleValue = ((uint16_t)buffer[0] << 8) | buffer[1];
-        resetI2CErrorCounter(i2c_addr);
-        return rawAngleValue * 0.087890625;
-    } else {
-        if (_i2cMutex != NULL) xSemaphoreGive(_i2cMutex);
-        _logger.error("I2C bytes not available from sensor");
-        updateI2CErrorCounter(i2c_addr);
-        return -999;
-    }
-}
-
-int MotorSensorController::checkMagnetPresence(int i2c_addr) {
-    int magnetStatus = 0;
-    byte error;
-
-    // Take shared I2C bus mutex
-    if (_i2cMutex != NULL && xSemaphoreTake(_i2cMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
-        _logger.error("I2C bus busy during magnet check for 0x" + String(i2c_addr, HEX));
-        return -999;
-    }
-
-    while (true) {
-        Wire.beginTransmission(i2c_addr);
-        Wire.write(0x0B); // Status register
-        error = Wire.endTransmission();
-
-        if (error != 0) {
-            _logger.error("I2C error during transmission to sensor 0x" + String(i2c_addr, HEX) + ": " + String(error));
-            updateI2CErrorCounter(i2c_addr);
-
-            // Check consecutive error limit
-            if ((i2c_addr == _az_hall_i2c_addr && _az.consecutiveI2cErrors > MAX_CONSECUTIVE_ERRORS) ||
-                (i2c_addr == _el_hall_i2c_addr && _el.consecutiveI2cErrors > MAX_CONSECUTIVE_ERRORS)) {
-                if (i2c_addr == _az_hall_i2c_addr) i2cErrorFlag_az = true;
-                else i2cErrorFlag_el = true;
-                if (_i2cMutex != NULL) xSemaphoreGive(_i2cMutex);
-                return -999;
+        // Wire.setTimeOut() already handles timeout - just check if data is available
+        if (bytesReceived == 2 && Wire.available() >= 2) {
+            Wire.readBytes(buffer, 2);
+            // RAW ANGLE is 12-bit: set bits in the top nibble mean bus corruption
+            if ((buffer[0] & 0xF0) == 0) {
+                word rawAngleValue = ((uint16_t)buffer[0] << 8) | buffer[1];
+                result = rawAngleValue * 0.087890625;
             }
-            continue;
         }
-
-        Wire.requestFrom(i2c_addr, 1);
-
-        // Wait for data with timeout instead of spinning forever
-        unsigned long waitStart = millis();
-        while (Wire.available() == 0) {
-            if (millis() - waitStart > 1000) {
-                _logger.error("I2C timeout waiting for magnet status from 0x" + String(i2c_addr, HEX));
-                if (_i2cMutex != NULL) xSemaphoreGive(_i2cMutex);
-                return -999;
-            }
-            delay(1);
-        }
-
-        magnetStatus = Wire.read();
-        break;
     }
 
     if (_i2cMutex != NULL) xSemaphoreGive(_i2cMutex);
-    resetI2CErrorCounter(i2c_addr);
+    return result;
+}
+
+int MotorSensorController::readMagnetStatusOnce(int i2c_addr, uint32_t mutexWaitMs) {
+    // Single-shot STATUS register read. Returns the byte, or -999 on I2C failure or
+    // if the bus mutex is busy. Silent: callers log. Does not touch the hold state.
+    int magnetStatus = -999;
+
+    // Take shared I2C bus mutex
+    if (_i2cMutex != NULL && xSemaphoreTake(_i2cMutex, pdMS_TO_TICKS(mutexWaitMs)) != pdTRUE) {
+        return -999;
+    }
+
+    Wire.beginTransmission(i2c_addr);
+    Wire.write(0x0B); // Status register
+    if (Wire.endTransmission() == 0 &&
+        Wire.requestFrom(i2c_addr, 1) == 1 && Wire.available() > 0) {
+        magnetStatus = Wire.read();
+    }
+
+    if (_i2cMutex != NULL) xSemaphoreGive(_i2cMutex);
     return magnetStatus;
+}
+
+int MotorSensorController::checkMagnetPresence(int i2c_addr) {
+    // Boot: return the STATUS byte only once STATUS_CONFIRM_READS consecutive
+    // successful reads returned the identical value (an ACKed garbage byte has a
+    // ~50% chance of a clear MD bit). -999 if not confirmed within the budget;
+    // the deferred start-up then takes over. Delays only after a failed read.
+    int last = -999;
+    uint8_t streak = 0;
+
+    for (int attempt = 0; attempt < MAGNET_CHECK_BOOT_ATTEMPTS; attempt++) {
+        int status = readMagnetStatusOnce(i2c_addr, MAGNET_CHECK_BOOT_MUTEX_MS);
+        if (status == -999) {
+            last = -999;
+            streak = 0;
+            delay(10);
+            continue;
+        }
+        if (status == last) {
+            streak++;
+        } else {
+            last = status;
+            streak = 1;
+        }
+        if (streak >= STATUS_CONFIRM_READS) return status;
+    }
+    return -999;
+}
+
+bool MotorSensorController::applyMagnetStatus(AxisState& axis, int magnetStatus) {
+    // Returns false (and changes nothing) if the STATUS read failed. Otherwise logs
+    // the magnet status, latches magnetFault if no magnet, and marks the axis checked.
+    if (magnetStatus == -999) return false;
+
+    const char* name = (&axis == &_az) ? "AZ" : "EL";
+    _logger.info(String(name) + " Magnet Detected (MD): " + String((magnetStatus & 32) > 0));
+    _logger.info(String(name) + " Magnet Too Weak (ML): " + String((magnetStatus & 16) > 0));
+    _logger.info(String(name) + " Magnet Too Strong (MH): " + String((magnetStatus & 8) > 0));
+
+    if ((magnetStatus & 32) == 0) {
+        _logger.error("NO " + String(name) + " MAGNET DETECTED!");
+        magnetFault = true;
+    }
+    axis.magnetChecked = true;
+    return true;
+}
+
+void MotorSensorController::serviceDeferredSensorInit(float degAngleAz, float degAngleEl) {
+    // Control task only. Nothing to do on a normal boot (both axes ready).
+    if (azSensorReady.load() && elSensorReady.load()) return;
+
+    unsigned long now = millis();
+    serviceDeferredAxis(_az, degAngleAz, now);
+    serviceDeferredAxis(_el, degAngleEl, now);
+}
+
+void MotorSensorController::serviceDeferredAxis(AxisState& axis, float degAngle, unsigned long now) {
+    if (axis.sensorReady->load()) return;
+    // While held, the angle is not valid; the hold warnings already report this
+    if (axis.i2cErrorFlag->load()) return;
+
+    bool isAz = (&axis == &_az);
+    const char* name = isAz ? "AZ" : "EL";
+
+    if (!axis.magnetChecked) {
+        if (now - axis.lastStatusTryMs < SENSOR_STATUS_RETRY_MS) return;
+        axis.lastStatusTryMs = now;
+        // One read per attempt; the value is trusted only after STATUS_CONFIRM_READS
+        // consecutive identical successful reads (a failure restarts the streak)
+        int status = readMagnetStatusOnce(isAz ? _az_hall_i2c_addr : _el_hall_i2c_addr,
+                                          MAGNET_CHECK_RUNTIME_MUTEX_MS);
+        if (status == -999) {
+            axis.statusLast = -999;
+            axis.statusStreak = 0;
+        } else if (status == axis.statusLast) {
+            if (axis.statusStreak < 255) axis.statusStreak++;
+        } else {
+            axis.statusLast = status;
+            axis.statusStreak = 1;
+        }
+        if (axis.statusStreak < STATUS_CONFIRM_READS || !applyMagnetStatus(axis, status)) {
+            if (now - axis.lastNotReadyWarnMs >= SENSOR_NOT_READY_LOG_INTERVAL_MS) {
+                axis.lastNotReadyWarnMs = now;
+                _logger.warn(String(name) + " position sensor STATUS register still unreadable or "
+                             "unconfirmed (I2C) - " + name + " held until it responds");
+            }
+            return;
+        }
+    }
+
+    // The filter must be seeded (3 agreeing reads) before the angle is trusted. Read
+    // outside _getAngleMutex: before ready only this task reads this axis' filter
+    // (EL tare refuses while not ready), and the flag never goes back to false.
+    if (!axis.angleFilterInitialized) return;
+
+    // Finalise. degAngle is this tick's filtered reading: with the filter seeded,
+    // readFilteredAngle() always returns the filtered (never placeholder) angle.
+    if (!isAz && _elStartAnglePending) {
+        setElStartAngle(degAngle);
+        setCorrectedAngleEl(correctAngle(getAdjustedElStartAngle(), degAngle));
+        _elStartAnglePending = false;
+        _logger.info("EL START ANGLE: " + String(getElStartAngle()));
+    }
+
+    // Reset latch/PID state computed from the placeholder angle via the normal path
+    if (isAz) _setPointAzUpdated = true;
+    else _setPointElUpdated = true;
+
+    // Ready LAST: the safety task (core 0) reads it
+    axis.sensorReady->store(true);
+    _logger.info(String(name) + " position sensor came up late - " + name + " axis now active");
+}
+
+void MotorSensorController::serviceI2CBusRecovery() {
+    // Control task only. Keeps its own view of how long each axis has been held,
+    // derived from the atomic hold flags (the hold start time itself lives under
+    // _getAngleMutex).
+    unsigned long now = millis();
+    bool azHold = i2cErrorFlag_az.load();
+    bool elHold = i2cErrorFlag_el.load();
+
+    // Publish "a sensor hold was active recently" for the safety task's power checks
+    if (azHold || elHold) {
+        _lastSensorHoldMs = now;
+        _sensorHoldSeen = true;
+    }
+
+    if (!azHold) _azHoldSeenMs = 0;
+    else if (_azHoldSeenMs == 0) _azHoldSeenMs = now;
+    if (!elHold) _elHoldSeenMs = 0;
+    else if (_elHoldSeenMs == 0) _elHoldSeenMs = now;
+
+    bool azDue = azHold && (now - _azHoldSeenMs >= I2C_BUS_RECOVERY_FIRST_MS);
+    bool elDue = elHold && (now - _elHoldSeenMs >= I2C_BUS_RECOVERY_FIRST_MS);
+
+    // Abort a strayed-address scan once its precondition is gone: never scan or
+    // write while EL is held (the bus may be noisy). A pending verify may finish
+    // even if AZ already recovered (it only probes).
+    if (_azScanState != AZSCAN_IDLE && (elHold || (!azHold && _azScanState != AZSCAN_VERIFY))) {
+        _azScanState = AZSCAN_IDLE;
+    }
+
+    // AZ-only outage (EL reads fine on the same bus): the bus itself works, so skip
+    // the bus re-init (EL may be driving) and look for an AS5600L whose address
+    // registers were altered instead.
+    if ((azDue && !elHold) || _azScanState != AZSCAN_IDLE) {
+        serviceAzAddressScan(now);
+        return;
+    }
+
+    if (!azDue && !elDue) return;
+    if (_busRecoveryAttempted && (now - _lastBusRecoveryMs < I2C_BUS_RECOVERY_INTERVAL_MS)) return;
+
+    // Take the shared bus mutex so no other task (INA219) is using Wire
+    if (_i2cMutex != NULL && xSemaphoreTake(_i2cMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return;  // bus busy, try again next tick
+    }
+
+    _busRecoveryAttempted = true;
+    _lastBusRecoveryMs = now;
+
+    Wire.end();
+
+    // Standard stuck-slave release: clock SCL 9 times with SDA released, then a STOP
+    pinMode(I2C_SDA_PIN, INPUT_PULLUP);
+    pinMode(I2C_SCL_PIN, OUTPUT_OPEN_DRAIN | PULLUP);
+    digitalWrite(I2C_SCL_PIN, HIGH);
+    delayMicroseconds(5);
+    for (int i = 0; i < 9; i++) {
+        digitalWrite(I2C_SCL_PIN, LOW);
+        delayMicroseconds(5);
+        digitalWrite(I2C_SCL_PIN, HIGH);
+        delayMicroseconds(5);
+    }
+    // STOP condition: SCL low -> SDA low -> SCL high -> SDA high
+    digitalWrite(I2C_SCL_PIN, LOW);
+    delayMicroseconds(5);
+    pinMode(I2C_SDA_PIN, OUTPUT_OPEN_DRAIN | PULLUP);
+    digitalWrite(I2C_SDA_PIN, LOW);
+    delayMicroseconds(5);
+    digitalWrite(I2C_SCL_PIN, HIGH);
+    delayMicroseconds(5);
+    digitalWrite(I2C_SDA_PIN, HIGH);
+    delayMicroseconds(5);
+    // Release both pins
+    pinMode(I2C_SDA_PIN, INPUT_PULLUP);
+    pinMode(I2C_SCL_PIN, INPUT_PULLUP);
+
+    bool started = Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_CLOCK_HZ);
+    Wire.setTimeOut(I2C_TIMEOUT_MS);
+
+    if (_i2cMutex != NULL) xSemaphoreGive(_i2cMutex);
+
+    uint32_t count = i2cBusRecoveries.fetch_add(1) + 1;
+    _logger.info("I2C bus recovery #" + String(count) + " performed (sensor hold: AZ=" +
+                 String(azHold ? "YES" : "NO") + ", EL=" + String(elHold ? "YES" : "NO") + ")");
+    if (!started) {
+        _logger.error("I2C bus recovery: Wire.begin() failed");
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Strayed AS5600L (AZ) address scan / repair. RF-corrupted bus traffic can write
+// the AS5600L's I2CADDR/I2CUPDT registers (0x20/0x21), after which the chip answers
+// at another address until the next power-up. Control task only; spread over ticks
+// (a few probes per tick, each chunk under _i2cMutex) so the 5 ms loop never stalls.
+// -----------------------------------------------------------------------------
+
+bool MotorSensorController::i2cProbe(uint8_t addr) {
+    Wire.beginTransmission(addr);
+    return Wire.endTransmission() == 0;  // zero-length write = address probe
+}
+
+// Register read for the scan only: never reads from the EL sensor (0x36) or the INA219.
+bool MotorSensorController::scanReadRegs(uint8_t addr, uint8_t reg, uint8_t* out, uint8_t n) {
+    if (addr == _el_hall_i2c_addr || addr == INA219Manager::I2C_ADDRESS) return false;
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0) return false;
+    if (Wire.requestFrom(addr, n) != n || Wire.available() < n) return false;
+    for (uint8_t i = 0; i < n; i++) out[i] = Wire.read();
+    return true;
+}
+
+bool MotorSensorController::readAs5600lAddrRegs(uint8_t addr, uint8_t out[2]) {
+    return scanReadRegs(addr, AS5600L_REG_I2CADDR, out, 2);
+}
+
+bool MotorSensorController::writeAs5600lAddrReg(uint8_t addr, uint8_t reg, uint8_t value) {
+    // !!! NEVER write register 0xFF (BURN): 0x80 burns the angle range, 0x40 PERMANENTLY
+    // burns MANG/CONFIG/I2CADDR into OTP. This helper only allows the two volatile
+    // address registers (I2CADDR 0x20, I2CUPDT 0x21), and never writes to the EL
+    // sensor (0x36) or the INA219.
+    // addr 0x00 is accepted (an AS5600L whose I2CADDR became 0). A write to 0x00 is an
+    // I2C general call, seen by every device that listens to it: its second byte (0x20
+    // here) has no defined general-call meaning (only 0x06 reset and 0x04 are defined;
+    // 0x21 has LSB=1, the "hardware general call" form, which only devices that
+    // implement it act on). The plain AS5600 has no registers 0x20/0x21 (its datasheet
+    // says writes to invalid addresses are not acknowledged), and the INA219 has no
+    // register 0x20.
+    if (reg != AS5600L_REG_I2CADDR && reg != AS5600L_REG_I2CUPDT) return false;
+    if (addr == _el_hall_i2c_addr || addr == INA219Manager::I2C_ADDRESS) return false;
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    Wire.write(value);
+    return Wire.endTransmission() == 0;
+}
+
+// Checks one item read twice from 0x00 (both reads must have succeeded).
+bool MotorSensorController::azZeroItemValid(uint8_t item) const {
+    if (item >= AZZ_ITEMS || !_azScanZeroReadOk[item][0] || !_azScanZeroReadOk[item][1]) return false;
+    const uint8_t* a = _azScanZeroBytes[item][0];
+    const uint8_t* b = _azScanZeroBytes[item][1];
+    switch (item) {
+    case AZZ_ADDR:     // identical, and one register holds address 0
+        return a[0] == b[0] && a[1] == b[1] && ((a[0] >> 1) == 0 || (a[1] >> 1) == 0);
+    case AZZ_STATUS:   // identical and MD (0x20) set; the other bits are undefined in the
+                       // datasheet and non-zero on real parts (observed 0xA7), so not checked
+        return a[0] == b[0] && (a[0] & 0x20);
+    case AZZ_RAW: {    // high nibble clear in both, 12-bit values within 1 degree
+        if ((a[0] & 0xF0) || (b[0] & 0xF0)) return false;
+        int v1 = ((a[0] & 0x0F) << 8) | a[1];
+        int v2 = ((b[0] & 0x0F) << 8) | b[1];
+        int d = abs(v1 - v2);
+        if (d > 2048) d = 4096 - d;  // wrap at 0/360
+        return d * 360.0f / 4096.0f <= 1.0f;
+    }
+    case AZZ_AGC:      // non-zero
+        return a[0] != 0 && b[0] != 0;
+    default:
+        return false;
+    }
+}
+
+void MotorSensorController::serviceAzAddressScan(unsigned long now) {
+    const uint8_t home = (uint8_t)_az_hall_i2c_addr;  // 0x40
+
+    if (_azScanState == AZSCAN_IDLE) {
+        // At most one scan per I2C_BUS_RECOVERY_INTERVAL_MS
+        if (_azScanEverStarted && (now - _azScanLastStartMs < I2C_BUS_RECOVERY_INTERVAL_MS)) return;
+        _azScanEverStarted = true;
+        _azScanLastStartMs = now;
+        _azScanState = AZSCAN_HOME;
+        _azScanHomeProbes = 0;
+        _azScanCtrlProbes = 0;
+        _azScanCtrlOk = false;
+        _azScanNextAddr = 0x00;
+        _azScanResponderCount = 0;
+        _azScanResponderTotal = 0;
+        _azScanIdentifyIdx = 0;
+        _azScanZeroAck = false;
+        _azScanZeroStage = 0;
+        memset(_azScanZeroBytes, 0, sizeof(_azScanZeroBytes));
+        memset(_azScanZeroReadOk, 0, sizeof(_azScanZeroReadOk));
+    }
+
+    // One chunk of bus work per tick, under the shared bus mutex (skip if busy)
+    if (_i2cMutex != NULL && xSemaphoreTake(_i2cMutex, pdMS_TO_TICKS(AZ_SCAN_MUTEX_WAIT_MS)) != pdTRUE) {
+        return;
+    }
+    Wire.setTimeOut(AZ_SCAN_XFER_TIMEOUT_MS);
+    unsigned long chunkStartUs = micros();
+
+    enum { LOG_NONE, LOG_HOME_ACKS, LOG_CONTROL_FAILED, LOG_NOT_FOUND, LOG_REPAIRED, LOG_VERIFY_FAILED } logEvent = LOG_NONE;
+    uint8_t logAddr = 0;
+
+    switch (_azScanState) {
+    case AZSCAN_HOME:
+        // 1a. Positive control: the EL sensor (reading fine on this bus) must ACK the
+        //     same zero-length probe with the same timeout, or a "no ACK" anywhere
+        //     proves nothing. Probe only; no register access to the EL sensor here.
+        // 1b. Does the AZ sensor still ACK at 0x40? Then this is not an address problem.
+        while ((micros() - chunkStartUs) < AZ_SCAN_TICK_BUDGET_US) {
+            if (!_azScanCtrlOk) {
+                if (_azScanCtrlProbes >= AZ_SCAN_CONTROL_PROBES) break;
+                _azScanCtrlProbes++;
+                if (i2cProbe((uint8_t)_el_hall_i2c_addr)) _azScanCtrlOk = true;
+                continue;
+            }
+            if (_azScanHomeProbes >= AZ_SCAN_HOME_PROBES) break;
+            _azScanHomeProbes++;
+            if (i2cProbe(home)) {
+                _azScanState = AZSCAN_IDLE;
+                logEvent = LOG_HOME_ACKS;
+                break;
+            }
+        }
+        if (_azScanState == AZSCAN_HOME) {
+            if (!_azScanCtrlOk && _azScanCtrlProbes >= AZ_SCAN_CONTROL_PROBES) {
+                _azScanState = AZSCAN_IDLE;  // control failed: no conclusion possible
+                logEvent = LOG_CONTROL_FAILED;
+            } else if (_azScanCtrlOk && _azScanHomeProbes >= AZ_SCAN_HOME_PROBES) {
+                _azScanState = AZSCAN_SWEEP;
+            }
+        }
+        break;
+
+    case AZSCAN_SWEEP: {
+        // 2. Probe 0x00..0x7F except EL (0x36), the INA219 and 0x40 (already probed).
+        //    0x00 is tracked separately (general-call address, extra identification).
+        uint8_t probes = 0;
+        while (_azScanNextAddr <= 0x7F && probes < AZ_SCAN_PROBES_PER_TICK &&
+               (micros() - chunkStartUs) < AZ_SCAN_TICK_BUDGET_US) {
+            uint8_t a = _azScanNextAddr++;
+            if (a == _el_hall_i2c_addr || a == INA219Manager::I2C_ADDRESS || a == home) continue;
+            probes++;
+            if (i2cProbe(a)) {
+                if (a == 0x00) {
+                    _azScanZeroAck = true;
+                } else {
+                    if (_azScanResponderCount < AZ_SCAN_MAX_RESPONDERS) {
+                        _azScanResponders[_azScanResponderCount] = a;
+                        _azScanRespRegsOk[_azScanResponderCount] = false;
+                        _azScanResponderCount++;
+                    }
+                    if (_azScanResponderTotal < 255) _azScanResponderTotal++;
+                }
+            }
+        }
+        if (_azScanNextAddr > 0x7F) {
+            if (_azScanResponderCount > 0) {
+                _azScanState = AZSCAN_IDENTIFY;
+                _azScanIdentifyIdx = 0;
+            } else if (_azScanZeroAck) {
+                _azScanState = AZSCAN_IDENTIFY_ZERO;
+                _azScanZeroStage = 0;
+            } else {
+                _azScanState = AZSCAN_IDLE;
+                logEvent = LOG_NOT_FOUND;
+            }
+        }
+        break;
+    }
+
+    case AZSCAN_IDENTIFY: {
+        // 3. One responder per tick: read I2CADDR/I2CUPDT twice; both reads must
+        //    succeed and match, and one register must hold this device's address.
+        uint8_t i = _azScanIdentifyIdx;
+        uint8_t a = _azScanResponders[i];
+        uint8_t r1[2] = {0, 0}, r2[2] = {0, 0};
+        bool ok = readAs5600lAddrRegs(a, r1) && readAs5600lAddrRegs(a, r2) &&
+                  r1[0] == r2[0] && r1[1] == r2[1];
+        _azScanRespRegs[i][0] = r1[0];
+        _azScanRespRegs[i][1] = r1[1];
+        _azScanRespRegsOk[i] = ok;
+        bool identified = ok && ((r1[0] >> 1) == a || (r1[1] >> 1) == a);
+
+        if (identified && i2cErrorFlag_el.load()) {
+            _azScanState = AZSCAN_IDLE;  // EL just went into hold: bus suspect, don't write
+        } else if (identified) {
+            // 4. Repair (temporary, volatile): same two writes as the reference
+            //    library's setAddress(). Never touches register 0xFF.
+            //    Both writes are always attempted and their results ignored: the
+            //    datasheet doesn't say at which write the address switches (if it
+            //    switches after I2CADDR, the I2CUPDT write NACKs at the old address
+            //    even though the repair worked). Only the verify step decides.
+            writeAs5600lAddrReg(a, AS5600L_REG_I2CADDR, (uint8_t)(home << 1));
+            writeAs5600lAddrReg(a, AS5600L_REG_I2CUPDT, (uint8_t)(home << 1));
+            _azScanRepairAddr = a;
+            _azScanState = AZSCAN_VERIFY;  // verify next tick
+        } else if (++_azScanIdentifyIdx >= _azScanResponderCount) {
+            if (_azScanZeroAck) {
+                _azScanState = AZSCAN_IDENTIFY_ZERO;
+                _azScanZeroStage = 0;
+            } else {
+                _azScanState = AZSCAN_IDLE;
+                logEvent = LOG_NOT_FOUND;
+            }
+        }
+        break;
+    }
+
+    case AZSCAN_IDENTIFY_ZERO: {
+        // 3b. 0x00 is the general-call address: any device that listens to general
+        //     calls may ACK the probe, so the register check alone is not enough.
+        //     One item per tick, each read twice (both reads must succeed):
+        //     STATUS, RAW ANGLE, AGC, then I2CADDR/I2CUPDT last so the final
+        //     identification read and the repair writes share one mutex hold.
+        static const uint8_t order[AZZ_ITEMS] = {AZZ_STATUS, AZZ_RAW, AZZ_AGC, AZZ_ADDR};
+        static const uint8_t regOf[AZZ_ITEMS] = {AS5600L_REG_I2CADDR, AS5600_REG_STATUS,
+                                                 AS5600_REG_RAW_ANGLE, AS5600_REG_AGC};
+        static const uint8_t lenOf[AZZ_ITEMS] = {2, 1, 2, 1};
+        if (_azScanZeroStage >= AZZ_ITEMS) {  // defensive
+            _azScanState = AZSCAN_IDLE;
+            break;
+        }
+        uint8_t item = order[_azScanZeroStage++];
+        for (uint8_t r = 0; r < 2; r++) {
+            _azScanZeroReadOk[item][r] = scanReadRegs(0x00, regOf[item], _azScanZeroBytes[item][r], lenOf[item]);
+        }
+        if (_azScanZeroStage < AZZ_ITEMS) break;  // more items next tick
+
+        bool identified = azZeroItemValid(AZZ_ADDR) && azZeroItemValid(AZZ_STATUS) &&
+                          azZeroItemValid(AZZ_RAW) && azZeroItemValid(AZZ_AGC);
+        if (identified && i2cErrorFlag_el.load()) {
+            _azScanState = AZSCAN_IDLE;  // EL just went into hold: bus suspect, don't write
+        } else if (identified) {
+            // 4b. Same repair as above, still inside the mutex hold of the final
+            //     identification read (see writeAs5600lAddrReg for why a write to
+            //     0x00 is safe for the other devices on the bus).
+            writeAs5600lAddrReg(0x00, AS5600L_REG_I2CADDR, (uint8_t)(home << 1));
+            writeAs5600lAddrReg(0x00, AS5600L_REG_I2CUPDT, (uint8_t)(home << 1));
+            _azScanRepairAddr = 0x00;
+            _azScanState = AZSCAN_VERIFY;  // verify next tick
+        } else {
+            _azScanState = AZSCAN_IDLE;
+            logEvent = LOG_NOT_FOUND;
+        }
+        break;
+    }
+
+    case AZSCAN_VERIFY: {
+        bool homeAcks = i2cProbe(home);
+        bool oldAcks;
+        if (_azScanRepairAddr == 0x00) {
+            // A probe of 0x00 can be ACKed by any general-call listener; only an
+            // addressed device answers the read phase, so use a register read.
+            uint8_t tmp[2];
+            oldAcks = readAs5600lAddrRegs(0x00, tmp);
+        } else {
+            oldAcks = i2cProbe(_azScanRepairAddr);
+        }
+        _azScanState = AZSCAN_IDLE;
+        logAddr = _azScanRepairAddr;
+        logEvent = (homeAcks && !oldAcks) ? LOG_REPAIRED : LOG_VERIFY_FAILED;
+        break;
+    }
+
+    default:
+        _azScanState = AZSCAN_IDLE;
+        break;
+    }
+
+    Wire.setTimeOut(I2C_TIMEOUT_MS);
+    if (_i2cMutex != NULL) xSemaphoreGive(_i2cMutex);
+
+    // Logging after releasing the bus
+    switch (logEvent) {
+    case LOG_HOME_ACKS:
+        if (!_azScanAckLogged || now - _azScanAckLogMs >= AZ_SCAN_LOG_INTERVAL_MS) {
+            _azScanAckLogged = true;
+            _azScanAckLogMs = now;
+            _logger.warn("AZ sensor ACKs at 0x40 but its angle reads are failing (not an address problem)");
+        }
+        break;
+    case LOG_CONTROL_FAILED:
+        if (!_azScanCtrlFailLogged || now - _azScanCtrlFailLogMs >= AZ_SCAN_LOG_INTERVAL_MS) {
+            _azScanCtrlFailLogged = true;
+            _azScanCtrlFailLogMs = now;
+            _logger.warn("AZ address scan aborted: its control probe of the EL sensor at 0x" +
+                         String(_el_hall_i2c_addr, HEX) + " got no ACK in " + String(AZ_SCAN_CONTROL_PROBES) +
+                         " attempts, so no conclusion can be drawn");
+        }
+        break;
+    case LOG_NOT_FOUND:
+        if (!_azScanNotFoundLogged || now - _azScanNotFoundLogMs >= AZ_SCAN_LOG_INTERVAL_MS) {
+            _azScanNotFoundLogged = true;
+            _azScanNotFoundLogMs = now;
+            String msg = "AZ sensor not found at 0x40. Other responders: ";
+            if (_azScanResponderTotal == 0) {
+                msg += "none";
+            } else {
+                for (uint8_t i = 0; i < _azScanResponderCount; i++) {
+                    if (i > 0) msg += ", ";
+                    msg += "0x" + String(_azScanResponders[i], HEX);
+                    if (_azScanRespRegsOk[i]) {
+                        msg += " (reg 0x20=0x" + String(_azScanRespRegs[i][0], HEX) +
+                               " 0x21=0x" + String(_azScanRespRegs[i][1], HEX) + ")";
+                    } else {
+                        msg += " (reg read failed/inconsistent)";
+                    }
+                }
+                if (_azScanResponderTotal > _azScanResponderCount) {
+                    msg += " (+" + String(_azScanResponderTotal - _azScanResponderCount) + " more)";
+                }
+            }
+            if (!_azScanZeroAck) {
+                msg += ". 0x00: no ACK";
+            } else {
+                // 0x00 ACKed but was not identified: every byte read from it
+                static const char* const names[AZZ_ITEMS] = {"0x20/0x21", "STATUS", "RAW ANGLE", "AGC"};
+                static const uint8_t lens[AZZ_ITEMS] = {2, 1, 2, 1};
+                msg += ". 0x00: ACK, not identified (";
+                for (uint8_t item = 0; item < AZZ_ITEMS; item++) {
+                    if (item > 0) msg += "; ";
+                    msg += names[item];
+                    msg += ":";
+                    for (uint8_t r = 0; r < 2; r++) {
+                        msg += (r == 0) ? " " : " / ";
+                        if (!_azScanZeroReadOk[item][r]) {
+                            msg += "read failed";
+                            continue;
+                        }
+                        for (uint8_t b = 0; b < lens[item]; b++) {
+                            char hx[8];
+                            snprintf(hx, sizeof(hx), "%s0x%02X", b > 0 ? " " : "", _azScanZeroBytes[item][r][b]);
+                            msg += hx;
+                        }
+                    }
+                }
+                msg += ")";
+            }
+            msg += " (control: EL 0x" + String(_el_hall_i2c_addr, HEX) + " ACK ok)";
+            _logger.warn(msg);
+        }
+        break;
+    case LOG_REPAIRED: {
+        uint32_t n = azAddressRepairs.fetch_add(1) + 1;
+        _logger.warn("AZ sensor was answering at 0x" + String(logAddr, HEX) +
+                     " instead of 0x40 (address registers altered, most likely by RF) and has been restored"
+                     " (repair #" + String(n) + ")");
+        break;
+    }
+    case LOG_VERIFY_FAILED:
+        _logger.error("AZ sensor address repair at 0x" + String(logAddr, HEX) +
+                      " failed to verify - will retry on the next scan");
+        break;
+    default:
+        break;
+    }
 }
 
 // =============================================================================
@@ -1662,9 +2390,30 @@ void MotorSensorController::setMaxPowerFaultTotal(int value) {
     }
 }
 
+bool MotorSensorController::isAxisMotionBlocked(const AxisState& axis) const {
+    // Non-latching motion block: sensor hold, sensor not ready yet, or no power
+    // monitoring (INA219 unavailable; not applied during emergency wind stow, where
+    // power limits are bypassed by design). Calibration-mode jogging is not affected.
+    if (axis.i2cErrorFlag->load() || !axis.sensorReady->load()) return true;
+    if (!ina219Manager.isSensorAvailable() && !_windStowActive.load()) return true;
+    return false;
+}
+
+bool MotorSensorController::isAxisDriven(bool azimuth) {
+    // An axis whose motion is blocked has its motor stopped, so it does not count as active
+    if (azimuth) {
+        return setPointState_az.load() && !_isAzMotorLatched.load() && !global_fault.load() &&
+               !isAxisMotionBlocked(_az);
+    }
+    return setPointState_el.load() && !_isElMotorLatched.load() && !global_fault.load() &&
+           !isAxisMotionBlocked(_el);
+}
+
 int MotorSensorController::getActivePowerThreshold() {
-    bool azActive = setPointState_az.load() && !_isAzMotorLatched.load() && !global_fault.load();
-    bool elActive = setPointState_el.load() && !_isElMotorLatched.load() && !global_fault.load();
+    return powerThresholdFor(isAxisDriven(true), isAxisDriven(false));
+}
+
+int MotorSensorController::powerThresholdFor(bool azActive, bool elActive) {
     if (azActive && elActive) return _maxPowerFaultTotal.load();
     if (azActive) return _maxPowerFaultAz.load();
     if (elActive) return _maxPowerFaultEl.load();
@@ -1679,13 +2428,15 @@ int MotorSensorController::getMotorSpeedPctAz() const {
     // PWM 0 = full speed, 255 = stopped. currentSpeed is the actual PWM value.
     // When motor is stopped, currentSpeed = MIN_AZ_SPEED but PWM pin is set to 255.
     // Report based on active state: if not active, 0%.
-    if (!setPointState_az.load() || _isAzMotorLatched.load() || global_fault.load()) return 0;
+    if (!setPointState_az.load() || _isAzMotorLatched.load() || global_fault.load() ||
+        isAxisMotionBlocked(_az)) return 0;
     int pct = (int)(100.0f * (1.0f - (float)_az.currentSpeed / 255.0f));
     return constrain(pct, 0, 100);
 }
 
 int MotorSensorController::getMotorSpeedPctEl() const {
-    if (!setPointState_el.load() || _isElMotorLatched.load() || global_fault.load()) return 0;
+    if (!setPointState_el.load() || _isElMotorLatched.load() || global_fault.load() ||
+        isAxisMotionBlocked(_el)) return 0;
     int pct = (int)(100.0f * (1.0f - (float)_el.currentSpeed / 255.0f));
     return constrain(pct, 0, 100);
 }
@@ -1921,12 +2672,25 @@ void MotorSensorController::calMoveMotor(const char* runTimeStr, const char* axi
     }
 }
 
-void MotorSensorController::calibrate_elevation() {
-    if (calMode) {
-        float tareAngle = readFilteredAngle(_el_hall_i2c_addr, _el);
-        setElStartAngle(tareAngle);
-        Serial.println("EL CAL DONE");
+bool MotorSensorController::calibrate_elevation() {
+    if (!calMode) return false;
+
+    if (!elSensorReady.load()) {
+        _logger.error("EL tare refused: EL position sensor has not come up yet (not ready)");
+        Serial.println("EL CAL FAILED - EL SENSOR UNREADABLE");
+        return false;
     }
+
+    float tareAngle = readFilteredAngle(_el_hall_i2c_addr, _el);
+    if (i2cErrorFlag_el.load()) {
+        // Feedback is not valid — refuse to tare against a stale angle
+        _logger.error("EL tare refused: EL position sensor is unreadable (sensor hold active)");
+        Serial.println("EL CAL FAILED - EL SENSOR UNREADABLE");
+        return false;
+    }
+    setElStartAngle(tareAngle);
+    Serial.println("EL CAL DONE");
+    return true;
 }
 
 void MotorSensorController::handleCalibrationMode() {
@@ -2056,28 +2820,6 @@ void MotorSensorController::slowPrint(const String& message, int messageID) {
     if (currentTime - lastPrintTimes[messageID] >= printDelay) {
         _logger.error(message);
         lastPrintTimes[messageID] = currentTime;
-    }
-}
-
-void MotorSensorController::updateI2CErrorCounter(int i2c_addr) {
-    if (i2c_addr == _az_hall_i2c_addr) {
-        if (_az.consecutiveI2cErrors < 255) _az.consecutiveI2cErrors++;
-        if (_az.consecutiveI2cErrors >= MAX_CONSECUTIVE_ERRORS) {
-            i2cErrorFlag_az = true;
-        }
-    } else if (i2c_addr == _el_hall_i2c_addr) {
-        if (_el.consecutiveI2cErrors < 255) _el.consecutiveI2cErrors++;
-        if (_el.consecutiveI2cErrors >= MAX_CONSECUTIVE_ERRORS) {
-            i2cErrorFlag_el = true;
-        }
-    }
-}
-
-void MotorSensorController::resetI2CErrorCounter(int i2c_addr) {
-    if (i2c_addr == _az_hall_i2c_addr) {
-        _az.consecutiveI2cErrors = 0;
-    } else if (i2c_addr == _el_hall_i2c_addr) {
-        _el.consecutiveI2cErrors = 0;
     }
 }
 

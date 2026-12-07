@@ -397,8 +397,20 @@ void SerialManager::printStatusInfo() {
     // === SYSTEM STATUS & ERRORS ===
     Serial.println("--- System Status & Errors ---");
     Serial.println("Cal Mode: " + String(_motorSensorCtrl.calMode ? "ON" : "OFF"));
-    Serial.println("Hall AZ Sensor I2C Error: " + String(_motorSensorCtrl.i2cErrorFlag_az ? "TRUE" : "FALSE"));
-    Serial.println("Hall EL Sensor I2C Error: " + String(_motorSensorCtrl.i2cErrorFlag_el ? "TRUE" : "FALSE"));
+    Serial.println("Hall AZ Sensor Hold (I2C, live): " + String(_motorSensorCtrl.i2cErrorFlag_az ? "TRUE" : "FALSE"));
+    Serial.println("Hall EL Sensor Hold (I2C, live): " + String(_motorSensorCtrl.i2cErrorFlag_el ? "TRUE" : "FALSE"));
+    Serial.println("Hall AZ Sensor I2C Error Count: " + String(_motorSensorCtrl.i2cErrorCount_az.load()));
+    Serial.println("Hall EL Sensor I2C Error Count: " + String(_motorSensorCtrl.i2cErrorCount_el.load()));
+    Serial.println("I2C Bus Recoveries: " + String(_motorSensorCtrl.i2cBusRecoveries.load()));
+    Serial.println("AZ Sensor Address Repairs: " + String(_motorSensorCtrl.azAddressRepairs.load()));
+    Serial.println("INA219 Read Error Count: " + String(_motorSensorCtrl.getIna219ErrorCount()));
+    Serial.println("Hall AZ Sensor Ready: " + String(_motorSensorCtrl.azSensorReady ? "TRUE" : "FALSE"));
+    Serial.println("Hall EL Sensor Ready: " + String(_motorSensorCtrl.elSensorReady ? "TRUE" : "FALSE"));
+    Serial.println("INA219 Available: " + String(_motorSensorCtrl.isIna219Available() ? "TRUE" : "FALSE"));
+    Serial.println("Free Heap: " + String(ESP.getFreeHeap()) + " bytes");
+    Serial.println("Min Free Heap Since Boot: " + String(ESP.getMinFreeHeap()) + " bytes");
+    Serial.println("Largest Free Heap Block: " + String(ESP.getMaxAllocHeap()) + " bytes");
+    Serial.println("Heap Size: " + String(ESP.getHeapSize()) + " bytes");
     Serial.println("Bad Angle Error: " + String(_motorSensorCtrl.badAngleFlag ? "TRUE" : "FALSE"));
     Serial.println("Magnet Error: " + String(_motorSensorCtrl.magnetFault ? "TRUE" : "FALSE"));
     Serial.println("Fault Tripped: " + String(_motorSensorCtrl.global_fault ? "TRUE" : "FALSE"));
