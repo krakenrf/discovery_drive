@@ -104,6 +104,15 @@ bool StellariumPoller::processApiResponse(const String& payload) {
         return false;
     }
 
+    // getValue() stops at the next space, so HTML that directly follows the altitude
+    // (e.g. `...+45°07'24.4"<br/>Gal.`) can be part of the token: cut at the first '<'
+    // (this also keeps the '/' of "<br/>" from being used as the separator).
+    int tagIndex = azAltStr.indexOf('<');
+    if (tagIndex != -1) {
+        azAltStr = azAltStr.substring(0, tagIndex);
+        azAltStr.trim();
+    }
+
     // Parse azimuth and elevation values
     int separatorIndex = azAltStr.indexOf('/');
     if (separatorIndex == -1) {
@@ -111,18 +120,30 @@ bool StellariumPoller::processApiResponse(const String& payload) {
         return false;
     }
 
-    float az = (float)parseDMS(azAltStr.substring(0, separatorIndex));
-    float el = (float)parseDMS(azAltStr.substring(separatorIndex + 1));
+    double azD = 0.0, elD = 0.0;
+    bool azOk = parseDMS(azAltStr.substring(0, separatorIndex), azD);
+    bool elOk = parseDMS(azAltStr.substring(separatorIndex + 1), elD);
+    float az = (float)azD;
+    float el = (float)elD;
+
+    // Never command a position that did not parse: keep the current setpoints
+    if (!azOk || !elOk || !isfinite(az) || !isfinite(el) || el < -90.0f || el > 90.0f) {
+        unsigned long now = millis();
+        if (!_parseWarned || now - _lastParseWarnMs >= PARSE_WARN_INTERVAL_MS) {
+            _parseWarned = true;
+            _lastParseWarnMs = now;
+            _logger.warn("Stellarium Az./Alt. not usable, position ignored: " + azAltStr);
+        }
+        return false;
+    }
 
     // Validate and clean up azimuth
-    if (isnan(az)) az = 0;
     az = fmod(az, 360.0);
     if (az < 0) {
         az += 360.0;
     }
 
     // Validate and clean up elevation (respect extended elevation + flip mode)
-    if (isnan(el)) el = 0;
     float elInternal;
     if (_motorSensorCtrl.isFlipModeEnabled()) {
         // Stellarium speaks flip [0, 180]; clamp on that scale, then translate.
@@ -160,34 +181,70 @@ String StellariumPoller::getValue(String data, String start, String end) {
     return data.substring(startIndex, endIndex);
 }
 
-double StellariumPoller::parseDMS(String dms) {
+// Unsigned decimal number: digits with at most one '.', at least one digit, nothing
+// else (no sign, spaces, exponent, inf/nan). Parsed with strtod, fully consumed.
+bool StellariumPoller::parsePlainNumber(const String& s, double& out) {
+    if (s.length() == 0) return false;
+    bool digit = false, dot = false;
+    for (unsigned int i = 0; i < s.length(); i++) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') digit = true;
+        else if (c == '.' && !dot) dot = true;
+        else return false;
+    }
+    if (!digit) return false;
+    const char* begin = s.c_str();
+    char* end = nullptr;
+    double v = strtod(begin, &end);
+    if (end != begin + s.length() || !isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+// Accepts exactly, with an optional leading '+' or '-':
+//   DMS:             D\u00b0M'S"   (minutes and seconds in [0, 60))
+//   decimal degrees: D.ddd\u00b0   (nothing after the degree sign)
+// Returns false (out unchanged) for anything else.
+bool StellariumPoller::parseDMS(String dms, double& out) {
     dms.trim();
-    
-    // Find degree, minute, and second markers
-    int degIndex = dms.indexOf("\u00b0");
-    int minIndex = dms.indexOf("'", degIndex);
-    int secIndex = dms.indexOf("\"", minIndex);
 
-    // Validate format
-    if (degIndex == -1 || minIndex == -1 || secIndex == -1) {
-        _logger.warn("Invalid DMS format: " + dms);
-        return 0.0;
+    bool negative = false;
+    if (dms.startsWith("-") || dms.startsWith("+")) {
+        negative = dms.startsWith("-");
+        dms = dms.substring(1);
     }
 
-    // Extract individual components
-    double degrees = dms.substring(0, degIndex).toDouble();
-    double minutes = dms.substring(degIndex + 2, minIndex).toDouble();
-    double seconds = dms.substring(minIndex + 1, secIndex).toDouble();
+    // Degree sign is the two-byte UTF-8 sequence C2 B0
+    const String degSign = "\u00b0";
+    int degIndex = dms.indexOf(degSign);
+    if (degIndex <= 0) return false;
 
-    // Convert to decimal degrees
-    double decimalDegrees = abs(degrees) + (minutes / 60.0) + (seconds / 3600.0);
-    
-    // Apply sign if negative
-    if (dms.startsWith("-")) {
-        decimalDegrees = -decimalDegrees;
+    double degrees;
+    if (!parsePlainNumber(dms.substring(0, degIndex), degrees)) return false;
+
+    String rest = dms.substring(degIndex + degSign.length());
+    double decimalDegrees;
+    if (rest.length() == 0) {
+        // Decimal degrees form
+        decimalDegrees = degrees;
+    } else {
+        // DMS form: rest must be exactly M'S"
+        int minIndex = rest.indexOf('\'');
+        if (minIndex <= 0) return false;
+        int secIndex = rest.indexOf('"', minIndex + 1);
+        if (secIndex <= minIndex + 1 || secIndex != (int)rest.length() - 1) return false;
+
+        double minutes, seconds;
+        if (!parsePlainNumber(rest.substring(0, minIndex), minutes)) return false;
+        if (!parsePlainNumber(rest.substring(minIndex + 1, secIndex), seconds)) return false;
+        if (minutes >= 60.0 || seconds >= 60.0) return false;
+
+        decimalDegrees = degrees + (minutes / 60.0) + (seconds / 3600.0);
     }
 
-    return decimalDegrees;
+    // Sign applies to the whole value (e.g. -0\u00b030'00" = -0.5)
+    out = negative ? -decimalDegrees : decimalDegrees;
+    return true;
 }
 
 // =============================================================================

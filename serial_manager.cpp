@@ -43,23 +43,35 @@ void SerialManager::runSerialLoop() {
     readSerialInput();
     
     if (_stringComplete) {
-        processCommand();
+        if (_inputOverflow) {
+            // Never execute a truncated line (it may end mid-number)
+            _inputString.trim();
+            if (_inputString.startsWith("AZ") || _inputString.startsWith("EL")) {
+                updateSerialActivity();  // a position client is clearly present
+            }
+            _logger.warn("Serial line longer than 63 characters dropped: " + _inputString + "...");
+        } else {
+            processCommand();
+        }
         resetInputBuffer();
     }
-    
+
     updateSerialActivityStatus();
 }
 
 void SerialManager::readSerialInput() {
     while (Serial.available()) {
         char inChar = (char)Serial.read();
-        if (_inputString.length() < 63) {  // Prevent overflow
-            _inputString += inChar;
-        }
-        
+
         if (inChar == '\n' || inChar == '\r') {
             _stringComplete = true;
             break;
+        }
+
+        if (_inputString.length() < 63) {  // Prevent overflow
+            _inputString += inChar;
+        } else {
+            _inputOverflow = true;  // keep discarding until the terminator
         }
     }
 }
@@ -88,7 +100,10 @@ void SerialManager::processCommand() {
 // =============================================================================
 
 bool SerialManager::processPositionQueries() {
-    if (_inputString == "AZ EL") {
+    // A line made only of the keywords AZ and/or EL (any whitespace between) is a query
+    int query = positionQueryMask(_inputString);
+
+    if (query == 3) {
         Serial.print("AZ");
         Serial.print(_motorSensorCtrl.getCorrectedAngleAz());
         Serial.print(" EL");
@@ -97,14 +112,14 @@ bool SerialManager::processPositionQueries() {
         return true;
     }
 
-    if (_inputString == "AZ") {
+    if (query == 1) {
         Serial.print("AZ");
         Serial.println(_motorSensorCtrl.getCorrectedAngleAz());
         updateSerialActivity();
         return true;
     }
 
-    if (_inputString == "EL") {
+    if (query == 2) {
         Serial.print("EL");
         Serial.println(displayElevation(_motorSensorCtrl.getCorrectedAngleEl()));
         updateSerialActivity();
@@ -313,24 +328,100 @@ bool SerialManager::processSystemCommands() {
 // UTILITY METHODS
 // =============================================================================
 
+static bool isSerialSpace(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+static bool startsWithPosKeyword(const char* s) {
+    return (s[0] == 'A' && s[1] == 'Z') || (s[0] == 'E' && s[1] == 'L');
+}
+
+// Value right after a keyword: optional spaces, then a maximal run of [0-9+-.] that
+// strtof must consume completely and that must be finite. No exponents, inf or nan
+// (those letters are not in the run, so e.g. "1e39" leaves "e39" behind and fails).
+static bool parseSerialValue(const char* s, size_t& i, float& out) {
+    while (s[i] == ' ' || s[i] == '\t') i++;
+    size_t start = i;
+    while ((s[i] >= '0' && s[i] <= '9') || s[i] == '+' || s[i] == '-' || s[i] == '.') i++;
+    size_t len = i - start;
+    if (len == 0 || len > 31) return false;
+    char buf[32];
+    memcpy(buf, s + start, len);
+    buf[len] = '\0';
+    char* end = nullptr;
+    float v = strtof(buf, &end);
+    if (end != buf + len || !isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+// Parses a whole position set line (it starts with AZ or EL). AZ and EL may each
+// appear at most once, in either order. After each value comes end of line,
+// whitespace or the other keyword; after a value and whitespace, anything that is
+// not a keyword ends parsing and is ignored (EasyComm "UP000 XXX DN000 XXX").
+// Returns false if any keyword present has an invalid value.
+bool SerialManager::parsePositionCommand(const String& line, bool& hasAz, float& az, bool& hasEl, float& el) {
+    const char* s = line.c_str();
+    size_t i = 0;
+    hasAz = false;
+    hasEl = false;
+
+    for (;;) {
+        if (!startsWithPosKeyword(s + i)) return false;
+        bool isAz = (s[i] == 'A');
+        if (isAz ? hasAz : hasEl) return false;  // keyword repeated
+        i += 2;
+
+        float v;
+        if (!parseSerialValue(s, i, v)) return false;
+        if (isAz) { hasAz = true; az = v; } else { hasEl = true; el = v; }
+
+        if (s[i] == '\0') return true;
+        if (startsWithPosKeyword(s + i)) continue;  // e.g. "AZ180EL45"
+        if (!isSerialSpace(s[i])) return false;      // junk right after the number
+        while (isSerialSpace(s[i])) i++;
+        if (s[i] == '\0') return true;
+        if (startsWithPosKeyword(s + i)) continue;
+        return true;                                  // trailing tokens ignored
+    }
+}
+
+// 1 = "AZ", 2 = "EL", 3 = both (either order); 0 if the line has anything else.
+int SerialManager::positionQueryMask(const String& line) {
+    const char* s = line.c_str();
+    size_t i = 0;
+    int mask = 0;
+    while (isSerialSpace(s[i])) i++;
+    if (s[i] == '\0') return 0;
+    while (s[i] != '\0') {
+        if (!startsWithPosKeyword(s + i)) return 0;
+        int bit = (s[i] == 'A') ? 1 : 2;
+        if (mask & bit) return 0;
+        mask |= bit;
+        i += 2;
+        if (s[i] != '\0' && !isSerialSpace(s[i])) return 0;  // "AZEL", "AZ?"
+        while (isSerialSpace(s[i])) i++;
+    }
+    return mask;
+}
+
 void SerialManager::parseAndSetPosition() {
-    int elIndex = _inputString.indexOf("EL");
-    int azIndex = _inputString.indexOf("AZ");
-    
-    if (azIndex != -1) {
-        // Extract AZ value — ends at "EL" if present, otherwise end of string
-        String az_str = (elIndex != -1) ? _inputString.substring(azIndex + 2, elIndex) 
-                                        : _inputString.substring(azIndex + 2);
-        az_str.trim();
-        float az = validateAndCleanAzimuth(az_str.toFloat());
+    // Parse the whole line first; apply nothing unless every keyword present is valid
+    bool hasAz = false, hasEl = false;
+    float azRaw = 0.0f, elRaw = 0.0f;
+    if (!parsePositionCommand(_inputString, hasAz, azRaw, hasEl, elRaw)) {
+        _logger.warn("Rejected malformed serial position command: " + _inputString);
+        return;
+    }
+
+    if (hasAz) {
+        float az = validateAndCleanAzimuth(azRaw);
         _motorSensorCtrl.setSetPointAz(az);
         _logger.info("Serial AZ command - Az: " + String(az, 2) + "°");
     }
-    
-    if (elIndex != -1) {
-        String el_str = _inputString.substring(elIndex + 2);
-        el_str.trim();
-        float el = validateAndCleanElevation(el_str.toFloat());
+
+    if (hasEl) {
+        float el = validateAndCleanElevation(elRaw);
         _motorSensorCtrl.setSetPointEl(el);
         _logger.info("Serial EL command - El: " + String(el, 2) + "°");
     }
@@ -498,4 +589,5 @@ void SerialManager::updateSerialActivityStatus() {
 void SerialManager::resetInputBuffer() {
     _inputString = "";
     _stringComplete = false;
+    _inputOverflow = false;
 }

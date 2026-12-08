@@ -1037,7 +1037,13 @@ void MotorSensorController::setSetPointAz(float value) {
         _logger.warn("Azimuth setpoint change blocked - wind stow active");
         return;
     }
-    
+
+    // Reject inf/NaN (e.g. "1e39" passes isnan() checks; fmod(inf) would give NaN)
+    if (!isfinite(value)) {
+        _logger.warn("Azimuth setpoint rejected - not a finite number");
+        return;
+    }
+
     // Record manual setpoint command time and deactivate wind tracking
     _lastManualSetpointTime = millis();
     
@@ -1068,7 +1074,19 @@ void MotorSensorController::setSetPointEl(float value) {
         _logger.warn("Elevation setpoint change blocked - wind stow active");
         return;
     }
-    
+
+    // Reject inf/NaN (e.g. "1e39" passes isnan() checks)
+    if (!isfinite(value)) {
+        _logger.warn("Elevation setpoint rejected - not a finite number");
+        return;
+    }
+
+    // Internal EL is always within -90..90 (flip mode included: internal = 90 - flip),
+    // so a value above 180 is a 0..360 angle just below 0 (e.g. a STOP that passes
+    // getCorrectedAngleEl() = 359.95 for -0.05). Without this, the smooth-tracking
+    // Kalman bounds clamp would send EL to +90.
+    if (value > 180.0f) value -= 360.0f;
+
     // Record manual setpoint command time and deactivate wind tracking
     _lastManualSetpointTime = millis();
     

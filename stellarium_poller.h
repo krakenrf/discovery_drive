@@ -56,6 +56,11 @@ private:
     std::atomic<bool> _stellariumOn = false;
     std::atomic<bool> _stellariumConnActive = false;
 
+    // Rate limit for the "unparseable position" warning (PollStellarium task only)
+    static constexpr unsigned long PARSE_WARN_INTERVAL_MS = 10000;
+    unsigned long _lastParseWarnMs = 0;
+    bool _parseWarned = false;
+
     // Core functionality helpers
     bool shouldPollStellarium(bool serialActive, String rotctl_client_ip);
     bool pollStellariumData();
@@ -63,7 +68,8 @@ private:
 
     // Utility methods
     String getValue(String data, String start, String end);
-    double parseDMS(String dms);
+    static bool parseDMS(String dms, double& out);
+    static bool parsePlainNumber(const String& s, double& out);
 };
 
 #endif // STELLARIUM_POLLER_H

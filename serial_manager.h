@@ -65,6 +65,8 @@ private:
 
     // Utility methods
     void parseAndSetPosition();
+    static bool parsePositionCommand(const String& line, bool& hasAz, float& az, bool& hasEl, float& el);
+    static int positionQueryMask(const String& line);  // 1 = AZ, 2 = EL, 3 = both, 0 = not a query
     float validateAndCleanAzimuth(float az);
     float validateAndCleanElevation(float el);
     float displayElevation(float internalEl);
@@ -77,6 +79,7 @@ private:
     // Serial communication state
     String _inputString = "";
     bool _stringComplete = false;
+    bool _inputOverflow = false;            // current line exceeded the buffer; drop it
     unsigned long _lastSerialActivity = 0;  // Timestamp of last serial activity
 };
 
