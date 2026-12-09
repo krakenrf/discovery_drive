@@ -413,10 +413,15 @@ void MotorSensorController::runSafetyLoop() {
         // clears, so the INA219 averages refresh), or when the INA219 has produced
         // no valid sample recently. If one axis is held but the other is driven,
         // keep jam protection for the driven axis.
+        // An axis stopped only by the low-voltage hold still counts as driven here,
+        // otherwise a sensor hold on the other axis would freeze the voltage
+        // evaluation and the low-voltage hold could never clear.
         bool anyHold = i2cErrorFlag_az.load() || i2cErrorFlag_el.load();
         unsigned long lastHoldMs = _lastSensorHoldMs.load();
         bool holdRecent = _sensorHoldSeen.load() && (millis() - lastHoldMs < POWER_CHECK_SETTLE_MS);
-        bool busSuspect = holdRecent && (!anyHold || (!azActive && !elActive));
+        bool azWanted = isAxisDriven(true, true);
+        bool elWanted = isAxisDriven(false, true);
+        bool busSuspect = holdRecent && (!anyHold || (!azWanted && !elWanted));
         bool dataStale = !ina219Manager.isDataFresh(POWER_DATA_MAX_AGE_MS);
         bool powerChecksSuspended = busSuspect || dataStale;
 
@@ -529,13 +534,79 @@ void MotorSensorController::runSafetyLoop() {
             hasNewErrors = true;
         }
 
-        // Check voltage level (only when NOT in emergency wind stow)
+        // Check voltage level (only when NOT in emergency wind stow). Low voltage
+        // is a temporary motor hold (applied in isAxisMotionBlocked()); repeated
+        // holds escalate to the latched lowVoltageFault.
         float loadVoltageValue = ina219Manager.getLoadVoltage();
-        if (!powerChecksSuspended && loadVoltageValue < getMinVoltageThreshold()) lowVoltageFault = true;
+        float minVoltage = getMinVoltageThreshold();
+        if (!lowVoltageFault) {
+            unsigned long nowMs = millis();
+            if (powerChecksSuspended) {
+                // Untrusted data: make no decision either way - restart both
+                // timers, keep the current hold state
+                _lowVoltageBelowSince = 0;
+                _lowVoltageOkSince = 0;
+            } else if (!lowVoltageHold.load()) {
+                if (loadVoltageValue < minVoltage) {
+                    if (_lowVoltageBelowSince == 0) {
+                        _lowVoltageBelowSince = nowMs;
+                    } else if (nowMs - _lowVoltageBelowSince >= LOW_VOLTAGE_ENTRY_MS) {
+                        // Enter the hold
+                        _lowVoltageBelowSince = 0;
+                        _lowVoltageOkSince = 0;
+                        uint32_t holdCount = lowVoltageHoldCount.fetch_add(1) + 1;
+                        if (_lowVoltageTrips == 0 || nowMs - _lowVoltageWindowStartMs > LOW_VOLTAGE_TRIP_WINDOW_MS) {
+                            _lowVoltageWindowStartMs = nowMs;
+                            _lowVoltageTrips = 1;
+                        } else {
+                            _lowVoltageTrips++;
+                        }
+                        if (_lowVoltageTrips >= LOW_VOLTAGE_MAX_TRIPS) {
+                            // Supply cannot carry the motors: latch the fault, as before
+                            lowVoltageFault = true;
+                            lowVoltageHold = false;
+                        } else {
+                            lowVoltageHold = true;
+                            _lowVoltageHoldStartMs = nowMs;
+                            _lowVoltageLastLogMs = nowMs;
+                            _logger.warn("LOW VOLTAGE: " + String(loadVoltageValue, 2) + "V is below the " +
+                                         String(minVoltage, 2) + "V limit - motors held until the supply recovers (hold #" +
+                                         String(holdCount) + ")");
+                        }
+                    }
+                } else {
+                    _lowVoltageBelowSince = 0;
+                }
+            } else {
+                if (loadVoltageValue >= minVoltage + LOW_VOLTAGE_RECOVER_MARGIN_V) {
+                    if (_lowVoltageOkSince == 0) {
+                        _lowVoltageOkSince = nowMs;
+                    } else if (nowMs - _lowVoltageOkSince >= LOW_VOLTAGE_RECOVER_MS) {
+                        // Clear the hold (the trip window is kept)
+                        lowVoltageHold = false;
+                        _lowVoltageBelowSince = 0;
+                        _lowVoltageOkSince = 0;
+                        _logger.info("Supply voltage recovered (" + String(loadVoltageValue, 2) +
+                                     "V) - low-voltage motor hold cleared after " +
+                                     String((nowMs - _lowVoltageHoldStartMs) / 1000) + " s");
+                    }
+                } else {
+                    _lowVoltageOkSince = 0;
+                }
+                if (lowVoltageHold.load() && nowMs - _lowVoltageLastLogMs >= LOW_VOLTAGE_LOG_INTERVAL_MS) {
+                    _lowVoltageLastLogMs = nowMs;
+                    _logger.warn("LOW VOLTAGE: still " + String(loadVoltageValue, 2) + "V (limit " +
+                                 String(minVoltage, 2) + "V) - motors held for " +
+                                 String((nowMs - _lowVoltageHoldStartMs) / 1000) + " s");
+                }
+            }
+        }
 
         if (lowVoltageFault) {
             global_fault = true;
-            errorText += "Voltage too low. Voltage: " + String(loadVoltageValue) + "V\n";
+            errorText += "Voltage too low " + String(LOW_VOLTAGE_MAX_TRIPS) + " times within " +
+                         String(LOW_VOLTAGE_TRIP_WINDOW_MS / 1000) +
+                         " s - supply cannot carry the motors. Voltage: " + String(loadVoltageValue) + "V\n";
             hasNewErrors = true;
         }
     } else {
@@ -553,6 +624,11 @@ void MotorSensorController::runSafetyLoop() {
         // Reset power/voltage faults during emergency stow to allow movement
         overPowerFault = false;
         lowVoltageFault = false;
+        // Low-voltage hold too; evaluation starts fresh after the stow (trip
+        // window and hold counter are kept)
+        lowVoltageHold = false;
+        _lowVoltageBelowSince = 0;
+        _lowVoltageOkSince = 0;
     }
 
     // Emergency stop on fault (except in calibration mode, wind stow mode, and wind tracking mode)
@@ -611,7 +687,10 @@ void MotorSensorController::setWindStowActive(bool active, const char* reason, f
             // Clear any existing power/voltage faults to allow emergency movement
             overPowerFault = false;
             lowVoltageFault = false;
-            
+            // Low-voltage hold too (also ignored by isAxisMotionBlocked() during the
+            // stow). Its timers are safety-task-only and are reset by runSafetyLoop().
+            lowVoltageHold = false;
+
         } else if (!active && wasActive) {
             _logger.info("Emergency wind stow deactivated - normal operation and safety limits resumed");
         }
@@ -2408,23 +2487,25 @@ void MotorSensorController::setMaxPowerFaultTotal(int value) {
     }
 }
 
-bool MotorSensorController::isAxisMotionBlocked(const AxisState& axis) const {
-    // Non-latching motion block: sensor hold, sensor not ready yet, or no power
-    // monitoring (INA219 unavailable; not applied during emergency wind stow, where
-    // power limits are bypassed by design). Calibration-mode jogging is not affected.
+bool MotorSensorController::isAxisMotionBlocked(const AxisState& axis, bool ignoreLowVoltageHold) const {
+    // Non-latching motion block: sensor hold, sensor not ready yet, no power
+    // monitoring (INA219 unavailable) or low-voltage hold. The last two are not
+    // applied during emergency wind stow, where power/voltage limits are bypassed
+    // by design. Calibration-mode jogging is not affected.
     if (axis.i2cErrorFlag->load() || !axis.sensorReady->load()) return true;
     if (!ina219Manager.isSensorAvailable() && !_windStowActive.load()) return true;
+    if (!ignoreLowVoltageHold && lowVoltageHold.load() && !_windStowActive.load()) return true;
     return false;
 }
 
-bool MotorSensorController::isAxisDriven(bool azimuth) {
+bool MotorSensorController::isAxisDriven(bool azimuth, bool ignoreLowVoltageHold) {
     // An axis whose motion is blocked has its motor stopped, so it does not count as active
     if (azimuth) {
         return setPointState_az.load() && !_isAzMotorLatched.load() && !global_fault.load() &&
-               !isAxisMotionBlocked(_az);
+               !isAxisMotionBlocked(_az, ignoreLowVoltageHold);
     }
     return setPointState_el.load() && !_isElMotorLatched.load() && !global_fault.load() &&
-           !isAxisMotionBlocked(_el);
+           !isAxisMotionBlocked(_el, ignoreLowVoltageHold);
 }
 
 int MotorSensorController::getActivePowerThreshold() {

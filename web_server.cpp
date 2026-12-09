@@ -867,6 +867,8 @@ void WebServerManager::setupAPIRoutes() {
         // Status flags
         doc["i2cErrorFlag_az"] = (int)msc.i2cErrorFlag_az.load();
         doc["i2cErrorFlag_el"] = (int)msc.i2cErrorFlag_el.load();
+        doc["lowVoltageHold"] = (int)msc.lowVoltageHold.load();
+        doc["lowVoltageHoldCount"] = msc.lowVoltageHoldCount.load();
         doc["i2cErrorCount_az"] = msc.i2cErrorCount_az.load();
         doc["i2cErrorCount_el"] = msc.i2cErrorCount_el.load();
         doc["i2cBusRecoveries"] = msc.i2cBusRecoveries.load();

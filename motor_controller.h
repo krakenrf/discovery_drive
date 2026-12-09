@@ -237,6 +237,12 @@ public:
     // resumes automatically once SENSOR_RECOVERY_READS consecutive good reads arrive.
     std::atomic<bool> i2cErrorFlag_az = false;
     std::atomic<bool> i2cErrorFlag_el = false;
+    // Live (non-latching) low-voltage hold: true while the supply is below the
+    // MIN_VOLTAGE limit. Both motors are stopped while held and resume
+    // automatically once the voltage has recovered (see LOW_VOLTAGE_* constants).
+    // Repeated holds escalate to the latched lowVoltageFault.
+    std::atomic<bool> lowVoltageHold{false};
+    std::atomic<uint32_t> lowVoltageHoldCount{0};  // hold entries since boot
     // Diagnostics: total failed/rejected angle reads per axis (incl. in-window outliers
     // discarded by the median-of-3) and I2C bus recoveries since boot
     std::atomic<uint32_t> i2cErrorCount_az{0};
@@ -522,7 +528,7 @@ private:
     // Over-power fault timing
     static constexpr unsigned long OVER_POWER_FAULT_MS = 1000;  // must exceed threshold for 1s
     unsigned long _overPowerStartTime = 0;
-    bool isAxisDriven(bool azimuth);                           // motor commanded to run (not latched/faulted/held)
+    bool isAxisDriven(bool azimuth, bool ignoreLowVoltageHold = false);  // motor commanded to run (not latched/faulted/held)
     int powerThresholdFor(bool azActive, bool elActive);
 
     // Power/voltage check gating: skip new power/voltage fault detection while the
@@ -530,6 +536,20 @@ private:
     static constexpr unsigned long POWER_CHECK_SETTLE_MS = 2000;        // after last sensor hold
     static constexpr unsigned long POWER_DATA_MAX_AGE_MS = 1000;        // max age of last valid INA219 sample
     static constexpr unsigned long POWER_STALE_LOG_INTERVAL_MS = 10000;
+
+    // Low-voltage motor hold (non-latching; escalates to lowVoltageFault)
+    static constexpr unsigned long LOW_VOLTAGE_ENTRY_MS = 500;          // continuously below the limit before holding (ignores motor start-up dips)
+    static constexpr float LOW_VOLTAGE_RECOVER_MARGIN_V = 1.0f;         // hysteresis: must reach limit + this to recover
+    static constexpr unsigned long LOW_VOLTAGE_RECOVER_MS = 3000;       // continuously at/above limit + margin before resuming
+    static constexpr unsigned long LOW_VOLTAGE_TRIP_WINDOW_MS = 60000;
+    static constexpr int LOW_VOLTAGE_MAX_TRIPS = 3;                     // this many holds within the window = supply cannot carry the motors -> latch the fault
+    static constexpr unsigned long LOW_VOLTAGE_LOG_INTERVAL_MS = 30000; // reminder while held
+    unsigned long _lowVoltageBelowSince = 0;          // safety task only (0 = not below)
+    unsigned long _lowVoltageOkSince = 0;             // safety task only (0 = not recovered)
+    unsigned long _lowVoltageHoldStartMs = 0;         // safety task only
+    unsigned long _lowVoltageLastLogMs = 0;           // safety task only
+    unsigned long _lowVoltageWindowStartMs = 0;       // safety task only
+    int _lowVoltageTrips = 0;                         // safety task only: holds in the current window (0 = no window)
     std::atomic<unsigned long> _lastSensorHoldMs{0};  // set by control task while any axis is held
     std::atomic<bool> _sensorHoldSeen{false};
     unsigned long _lastPowerStaleLogMs = 0;           // safety task only
@@ -675,7 +695,7 @@ private:
     bool writeAs5600lAddrReg(uint8_t addr, uint8_t reg, uint8_t value);  // caller holds _i2cMutex
     void serviceDeferredSensorInit(float degAngleAz, float degAngleEl);
     void serviceDeferredAxis(AxisState& axis, float degAngle, unsigned long now);
-    bool isAxisMotionBlocked(const AxisState& axis) const;
+    bool isAxisMotionBlocked(const AxisState& axis, bool ignoreLowVoltageHold = false) const;
 
 
     // Utility methods

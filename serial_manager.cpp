@@ -490,6 +490,8 @@ void SerialManager::printStatusInfo() {
     Serial.println("Cal Mode: " + String(_motorSensorCtrl.calMode ? "ON" : "OFF"));
     Serial.println("Hall AZ Sensor Hold (I2C, live): " + String(_motorSensorCtrl.i2cErrorFlag_az ? "TRUE" : "FALSE"));
     Serial.println("Hall EL Sensor Hold (I2C, live): " + String(_motorSensorCtrl.i2cErrorFlag_el ? "TRUE" : "FALSE"));
+    Serial.println("Low Voltage Hold: " + String(_motorSensorCtrl.lowVoltageHold ? "TRUE" : "FALSE"));
+    Serial.println("Low Voltage Holds: " + String(_motorSensorCtrl.lowVoltageHoldCount.load()));
     Serial.println("Hall AZ Sensor I2C Error Count: " + String(_motorSensorCtrl.i2cErrorCount_az.load()));
     Serial.println("Hall EL Sensor I2C Error Count: " + String(_motorSensorCtrl.i2cErrorCount_el.load()));
     Serial.println("I2C Bus Recoveries: " + String(_motorSensorCtrl.i2cBusRecoveries.load()));
