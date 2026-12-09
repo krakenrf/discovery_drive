@@ -35,7 +35,7 @@
 #endif
 
 // Firmware version
-const char* FIRMWARE_VERSION = "2.1.0";
+const char* FIRMWARE_VERSION = "2.2.0";
 
 // I2C pins/clock/timeout are defined in MotorSensorController (motor_controller.h)
 const int _SERIAL_BAUD = 19200;
@@ -122,6 +122,7 @@ void setup() {
   // IMPORTANT: Set up the cross-reference between weather poller and motor controller
   // This enables wind safety features
   motorSensorCtrl.setWeatherPoller(&weatherPoller);
+  serialManager.setWeatherPoller(&weatherPoller);
   logger.info("Wind safety integration enabled");
 
   xTaskCreatePinnedToCore(
@@ -303,6 +304,7 @@ void PollWeather(void *pvParameters){
   for(;;)
   {
     if (wifiManager.wifiDisabled.load()) {
+      weatherPoller.evaluateWindSafety();  // the wind data keeps ageing while WiFi is off
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }

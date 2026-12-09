@@ -28,6 +28,7 @@
 #include "logger.h"
 
 class WiFiManager;
+class WeatherPoller;
 
 class SerialManager {
 public:
@@ -38,6 +39,7 @@ public:
     void begin();
     void runSerialLoop();
     void setWiFiManager(WiFiManager* wm);
+    void setWeatherPoller(WeatherPoller* wp);
 
     // Public state variables
     std::atomic<bool> serialActive = false;
@@ -48,6 +50,7 @@ private:
     MotorSensorController& _motorSensorCtrl;
     Logger& _logger;
     WiFiManager* _wifiManager = nullptr;
+    WeatherPoller* _weatherPoller = nullptr;
 
     // Core functionality helpers
     void readSerialInput();

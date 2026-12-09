@@ -1002,6 +1002,9 @@ void WebServerManager::setupAPIRoutes() {
         WindStowState windStowState = msc.getWindStowState();
         doc["windStowActive"] = windStowState.active ? "YES" : "NO";
         doc["windStowReason"] = windStowState.reason;
+        doc["windStowStatus"] = msc.getWindStowStatus();
+        doc["windDataAgeS"] = weatherPoller.getWindDataAgeS();        // -1 = never fetched
+        doc["windDataState"] = weatherPoller.getWindDataStateString();
         doc["stowDirection"] = r1(windSafetyData.currentStowDirection);
         doc["windTrackingActive"] = msc.isWindTrackingActive() ? "YES" : "NO";
         doc["emergencyStowActive"] = windSafetyData.emergencyStowActive ? "YES" : "NO";

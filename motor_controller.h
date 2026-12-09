@@ -36,6 +36,7 @@ struct WindStowState {
     bool active = false;
     char reason[64] = "None";
     float direction = 0.0f;
+    bool directionValid = true;   // false: wind direction unknown, AZ holds the position it had at activation
 };
 
 struct WindTrackingState {
@@ -141,6 +142,15 @@ public:
     WindStowState getWindStowState();
     bool isWindStowActive();
     void performWindStow();
+    // "" when no stow, else "MOVING", "STOWED", "FAILED AZ", "FAILED EL",
+    // "FAILED AZ+EL" or "BLOCKED BY FAULT"
+    const char* getWindStowStatus() const;
+    // Latched faults that make the rotator unsafe to move at all (everything that
+    // sets global_fault except the power faults overPowerFault/lowVoltageFault)
+    bool hasHardFault() const;
+    // global_fault stops the motors, except during a wind stow (not in cal mode)
+    // when only power faults are latched: the stow may still move
+    bool isFaultBlockingMotion() const;
     bool isMovementBlocked();
 
     // Wind tracking methods
@@ -511,7 +521,29 @@ private:
     // Wind stow state
     char _windStowReason[64] = "";
     float _windStowDirection = 0.0;
+    bool _windStowDirectionValid = true;   // under _windStowMutex
     unsigned long _lastWindStowUpdate = 0;
+
+    // Wind stow limits: one bounded attempt per stow activation. A stow runs at
+    // emergency gains with the normal power limits replaced by a ceiling of
+    // STOW_POWER_LIMIT_FACTOR x the normal threshold, and an axis that does not
+    // make progress is stopped for the rest of the stow.
+    static constexpr float STOW_PROGRESS_MIN_DEG = 2.0f;               // must move this far ...
+    static constexpr unsigned long STOW_PROGRESS_TIMEOUT_MS = 5000;    // ... within this long while driven
+    static constexpr float STOW_PROGRESS_MIN_ERROR_DEG = 3.0f;         // watchdog off on the final approach
+    static constexpr float STOW_POWER_LIMIT_FACTOR = 2.0f;
+    std::atomic<bool> _windStowFailedAz{false};      // set by safety task, cleared by control task on stow (de)activation
+    std::atomic<bool> _windStowFailedEl{false};
+    std::atomic<uint32_t> _windStowGeneration{0};    // bumped by control task on each stow activation
+    uint32_t _stowSeenGeneration = 0;                // safety task only
+    bool _stowRefValid[2] = {false, false};          // safety task only: [0] = AZ, [1] = EL
+    float _stowRefAngle[2] = {0.0f, 0.0f};           // safety task only
+    unsigned long _stowRefMs[2] = {0, 0};            // safety task only
+    unsigned long _stowOverPowerStart = 0;           // safety task only (0 = not above the ceiling)
+    bool _stowBlockedLogged = false;                 // safety task only
+    void serviceWindStowWatchdog();                  // safety task only
+    void checkStowAxisProgress(int idx, bool driven, float angle, double error, const char* name,
+                               std::atomic<bool>& failed);
 
     // Auto-home state
     std::atomic<unsigned long> _autoHomeTimeoutMs{180000};  // 3 minutes default
@@ -530,6 +562,7 @@ private:
     unsigned long _overPowerStartTime = 0;
     bool isAxisDriven(bool azimuth, bool ignoreLowVoltageHold = false);  // motor commanded to run (not latched/faulted/held)
     int powerThresholdFor(bool azActive, bool elActive);
+    bool arePowerChecksSuspended(bool& dataStale);   // INA219 data untrusted (safety task)
 
     // Power/voltage check gating: skip new power/voltage fault detection while the
     // I2C bus is suspect (recent sensor hold) or the INA219 data is stale
@@ -653,7 +686,7 @@ private:
 
     // Wind safety methods
     void updateWindStowStatus();
-    void setWindStowActive(bool active, const char* reason, float direction);
+    bool setWindStowActive(bool active, const char* reason, float direction, bool directionValid = true);  // true = stow just activated
     bool shouldBlockMovement();
 
     // Auto-home methods

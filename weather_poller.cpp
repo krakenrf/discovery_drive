@@ -17,33 +17,85 @@
  */
 
 #include "weather_poller.h"
+#include <esp_heap_caps.h>
 
-// Print adapter that writes to a pre-allocated char buffer (zero heap cost).
-// Used with http.writeToStream() which handles chunked encoding, etc.
-class BufferPrint : public Stream {
-    char* _buf;
-    size_t _size;
-    size_t _pos;
+// ArduinoJson allocator that counts the heap held by the documents it serves
+// (JsonDocument::memoryUsage() always returns 0 in ArduinoJson 7) and refuses
+// to grow past a limit, which the parser reports as NoMemory. Lives on the
+// weather task's stack for one poll only.
+class CountingJsonAllocator : public ArduinoJson::Allocator {
+    size_t _limit;
+    size_t _inUse = 0;
+    size_t _peak = 0;
+    void track(void* p) {
+        _inUse += heap_caps_get_allocated_size(p);
+        if (_inUse > _peak) _peak = _inUse;
+    }
 public:
-    BufferPrint(char* buf, size_t size) : _buf(buf), _size(size), _pos(0) {}
-    size_t write(uint8_t c) override {
-        if (_pos < _size - 1) { _buf[_pos++] = c; return 1; }
-        return 0;
+    explicit CountingJsonAllocator(size_t limit) : _limit(limit) {}
+    void* allocate(size_t size) override {
+        if (_inUse + size > _limit) return nullptr;
+        void* p = malloc(size);
+        if (p != nullptr) track(p);
+        return p;
     }
-    size_t write(const uint8_t* buf, size_t len) override {
-        size_t room = _size - 1 - _pos;
-        size_t n = (len < room) ? len : room;
-        memcpy(_buf + _pos, buf, n);
-        _pos += n;
-        return n;
+    void deallocate(void* ptr) override {
+        if (ptr != nullptr) _inUse -= heap_caps_get_allocated_size(ptr);
+        free(ptr);
     }
-    size_t length() const { return _pos; }
-    void terminate() { _buf[_pos] = '\0'; }
-    // Stream interface stubs (write-only, never read from)
-    int available() override { return 0; }
-    int read() override { return -1; }
-    int peek() override { return -1; }
+    void* reallocate(void* ptr, size_t newSize) override {
+        size_t oldSize = (ptr != nullptr) ? heap_caps_get_allocated_size(ptr) : 0;
+        if (newSize > oldSize && _inUse - oldSize + newSize > _limit) return nullptr;
+        void* p = realloc(ptr, newSize);
+        if (p != nullptr || newSize == 0) _inUse -= oldSize;  // size 0 frees the block
+        if (p != nullptr) track(p);
+        return p;
+    }
+    size_t inUse() const { return _inUse; }
+    size_t peak() const { return _peak; }
 };
+
+// Copy a URL for logging with the value of its key= parameter replaced by ***
+static void maskApiKey(const char* url, char* out, size_t outSize) {
+    const char* key = strstr(url, "key=");
+    if (key == nullptr) {
+        snprintf(out, outSize, "%s", url);
+        return;
+    }
+    const char* rest = strchr(key, '&');  // the parameters after the key, if any
+    snprintf(out, outSize, "%.*s***%s", (int)(key + 4 - url), url, rest ? rest : "");
+}
+
+// Parse filter for the forecast.json reply: every key path read by
+// extractCurrentWeather(), extractForecastWeather() and the "error" check.
+// Keep it in step with those functions - a field missing here reads as 0/null.
+// [0] in a filter applies to every element of the array.
+static void buildResponseFilter(JsonDocument& filter) {
+    filter["error"] = true;  // whole object (code + message)
+
+    JsonObject current = filter["current"].to<JsonObject>();
+    current["last_updated"] = true;
+    current["wind_kph"] = true;
+    current["wind_degree"] = true;
+    current["gust_kph"] = true;
+    current["temp_c"] = true;
+    current["precip_mm"] = true;
+    current["humidity"] = true;
+    current["condition"]["code"] = true;
+    current["condition"]["text"] = true;
+
+    JsonObject hour = filter["forecast"]["forecastday"][0]["hour"][0].to<JsonObject>();
+    hour["time"] = true;
+    hour["wind_kph"] = true;
+    hour["wind_degree"] = true;
+    hour["gust_kph"] = true;
+    hour["temp_c"] = true;
+    hour["precip_mm"] = true;
+    hour["snow_cm"] = true;
+    hour["humidity"] = true;
+    hour["condition"]["code"] = true;
+    hour["condition"]["text"] = true;
+}
 
 // =============================================================================
 // CONSTRUCTOR AND INITIALIZATION
@@ -113,11 +165,15 @@ void WeatherPoller::begin() {
 // =============================================================================
 
 void WeatherPoller::runWeatherLoop(bool wifiConnected) {
-    // Check if we should poll weather data
-    if (!shouldPollWeather()) {
-        return;
+    // Poll when due, then (on every call, whether or not a poll was due or
+    // possible) re-check wind safety against the age of the data we have
+    if (shouldPollWeather()) {
+        pollAndUpdate(wifiConnected);
     }
-    
+    evaluateWindSafety();
+}
+
+void WeatherPoller::pollAndUpdate(bool wifiConnected) {
     if (!wifiConnected) {
         setErrorState("WiFi disconnected");
         return;
@@ -134,12 +190,14 @@ void WeatherPoller::runWeatherLoop(bool wifiConnected) {
         return;
     }
     
-    // Attempt to poll weather data
-    _lastPollTime = millis();
-    
+    // Attempt to poll weather data (0 is kept to mean "never attempted")
+    unsigned long pollStart = millis();
+    _lastPollTime = (pollStart == 0) ? 1 : pollStart;
+
     if (pollWeatherData()) {
         _lastSuccessTime = millis();
-        updateWindSafetyStatus(); // Update wind safety after successful poll
+        updateWindSafetyStatus(true); // Update wind safety after successful poll
+        _lastWindEvalMs = millis();   // the periodic check need not repeat it now
         _logger.info("Weather data updated successfully (free heap: " + String(ESP.getFreeHeap()) + ")");
     } else {
         _logger.warn("Failed to update weather data (free heap: " + String(ESP.getFreeHeap()) + ")");
@@ -158,27 +216,32 @@ bool WeatherPoller::shouldPollWeather() {
         return true;
     }
     
+    unsigned long lastPoll = _lastPollTime.load();
+    unsigned long lastSuccess = _lastSuccessTime.load();
     unsigned long currentTime = millis();
-    unsigned long timeSinceLastPoll = currentTime - _lastPollTime;
-    unsigned long timeSinceLastSuccess = currentTime - _lastSuccessTime;
-    
-    // First boot scenario - poll immediately if we've never successfully updated
-    if (_lastSuccessTime == 0 && timeSinceLastPoll > 5000) { // Wait 5 seconds after boot for system to settle
+
+    // Very first attempt - wait 5 seconds after boot for the system to settle
+    if (lastPoll == 0) {
+        if (currentTime < FIRST_POLL_DELAY_MS) {
+            return false;
+        }
         _logger.debug("First weather poll attempt after boot");
         return true;
     }
-    
+
+    unsigned long timeSinceLastPoll = currentTime - lastPoll;
+
     // Regular interval polling
     if (timeSinceLastPoll >= POLL_INTERVAL_MS) {
         return true;
     }
-    
-    // Retry on error after shorter interval (even shorter after truncation)
-    unsigned long retryInterval = _lastPollWasTruncation.load() ? TRUNCATION_RETRY_MS : RETRY_INTERVAL_MS;
-    if (timeSinceLastSuccess >= POLL_INTERVAL_MS && timeSinceLastPoll >= retryInterval) {
+
+    // Retry a failed fetch every RETRY_INTERVAL_MS, including before the first success
+    bool fetchOverdue = (lastSuccess == 0) || (currentTime - lastSuccess >= POLL_INTERVAL_MS);
+    if (fetchOverdue && timeSinceLastPoll >= RETRY_INTERVAL_MS) {
         return true;
     }
-    
+
     return false;
 }
 
@@ -189,18 +252,23 @@ bool WeatherPoller::pollWeatherData() {
         return false;
     }
 
-    _logger.debug("Polling weather API: " + String(apiUrl));
+    // Log the URL with the API key masked (the real URL buffer is left alone)
+    char logUrl[256];
+    maskApiKey(apiUrl, logUrl, sizeof(logUrl));
+    _logger.debug("Polling weather API: " + String(logUrl));
 
     bool success = false;
 
     // Use a fresh WiFiClient each request to avoid stale-socket errors (-1).
     // Stack-local client is cleaned up automatically when this function returns.
     WiFiClient client;
-    client.setTimeout(HTTP_READ_TIMEOUT_MS / 1000);
 
     HTTPClient http;
     http.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
     http.setTimeout(HTTP_READ_TIMEOUT_MS);
+    // HTTP/1.0 replies are never chunked, so the JSON parser can read the body
+    // straight from the socket
+    http.useHTTP10(true);
 
     if (!http.begin(client, apiUrl)) {
         setErrorState("HTTP begin failed");
@@ -210,42 +278,49 @@ bool WeatherPoller::pollWeatherData() {
     int httpResponseCode = http.GET();
 
     if (httpResponseCode == 200) {
-        // Read response into pre-allocated char buffer (BSS, zero heap cost).
-        // writeToStream handles chunked encoding; BufferPrint writes to our buffer.
-        BufferPrint bp(_responseBuf, RESPONSE_BUF_SIZE);
-        http.writeToStream(&bp);
-        bp.terminate();
-        size_t totalRead = bp.length();
+        // Stream-parse the reply, keeping only the fields the extract helpers
+        // read, so the size of the full reply does not matter. The filtered
+        // document holds ~50 forecast hours (roughly 10-15 KB of heap).
+        CountingJsonAllocator jsonAlloc(JSON_HEAP_LIMIT);
+        JsonDocument filter(&jsonAlloc);
+        buildResponseFilter(filter);
+        JsonDocument doc(&jsonAlloc);
 
-        // Done reading — free HTTP resources before JSON parsing
+        // A read stall ends the parse (IncompleteInput) after HTTP_READ_TIMEOUT_MS
+        // without data. HTTPClient sets the same value on connect; set it here
+        // so the bound does not depend on that.
+        Stream& body = http.getStream();
+        body.setTimeout(HTTP_READ_TIMEOUT_MS);
+
+        uint32_t heapBefore = ESP.getFreeHeap();
+        DeserializationError error = deserializeJson(doc, body, DeserializationOption::Filter(filter));
+        uint32_t heapAfterParse = ESP.getFreeHeap();
+
+        // Done reading - free HTTP resources and the filter before extracting
         http.end();
         client.stop();
+        filter.clear();
 
-        _logger.debug("Weather API response: " + String(totalRead) + " bytes (free heap: " + String(ESP.getFreeHeap()) + ")");
-
-        if (totalRead == 0) {
-            _lastPollWasTruncation = true;
-            setErrorState("Empty response from API");
-            return false;
-        }
-
-        DynamicJsonDocument doc(8192);
-        DeserializationError error = deserializeJson(doc, _responseBuf);
+        _logger.debug("Weather API reply parsed: JSON heap " + String(jsonAlloc.inUse()) +
+                      " bytes (peak " + String(jsonAlloc.peak()) + "), free heap " +
+                      String(heapBefore) + " before parse, " + String(heapAfterParse) + " after, " +
+                      String(ESP.getFreeHeap()) + " now (largest block " + String(ESP.getMaxAllocHeap()) + ")");
 
         if (error) {
             char errBuf[128];
-            if (error == DeserializationError::IncompleteInput ||
-                error == DeserializationError::EmptyInput) {
-                _lastPollWasTruncation = true;
-                snprintf(errBuf, sizeof(errBuf), "JSON parse error: %s (truncated response)", error.c_str());
+            if (error == DeserializationError::IncompleteInput) {
+                snprintf(errBuf, sizeof(errBuf), "Reply cut off (connection dropped or no data for %lus)",
+                         HTTP_READ_TIMEOUT_MS / 1000);
+            } else if (error == DeserializationError::EmptyInput) {
+                snprintf(errBuf, sizeof(errBuf), "Empty response from API (connection dropped or no data for %lus)",
+                         HTTP_READ_TIMEOUT_MS / 1000);
+            } else if (error == DeserializationError::NoMemory) {
+                snprintf(errBuf, sizeof(errBuf), "JSON parse error: reply too large for JSON buffer");
             } else {
-                _lastPollWasTruncation = false;
                 snprintf(errBuf, sizeof(errBuf), "JSON parse error: %s", error.c_str());
             }
             setErrorState(errBuf);
         } else {
-            _lastPollWasTruncation = false;
-
             if (doc.containsKey("error")) {
                 char errBuf[128];
                 const char* apiError = doc["error"]["message"].as<const char*>();
@@ -298,19 +373,107 @@ bool WeatherPoller::pollWeatherData() {
 // WIND SAFETY METHODS
 // =============================================================================
 
-void WeatherPoller::updateWindSafetyStatus() {
+// Periodic wind safety check (weather task). Runs whether or not polling is
+// enabled, WiFi is up or the configuration is complete, so a decision based
+// on old data cannot stand forever.
+void WeatherPoller::evaluateWindSafety() {
+    unsigned long now = millis();
+    if (_lastWindEvalMs != 0 && now - _lastWindEvalMs < WIND_EVAL_INTERVAL_MS) {
+        return;
+    }
+    _lastWindEvalMs = now;
+    if (_lastWindEvalMs == 0) _lastWindEvalMs = 1;  // keep 0 meaning "not evaluated yet"
+    updateWindSafetyStatus(false);
+}
+
+// Age of the wind data: time since the last successful fetch, or since boot
+// if there has never been one
+unsigned long WeatherPoller::windDataAgeMs() {
+    unsigned long last = _lastSuccessTime.load();  // load before millis() so the subtraction cannot wrap
+    unsigned long now = millis();
+    return (last == 0) ? now : now - last;
+}
+
+int WeatherPoller::classifyWindDataAge(unsigned long ageMs) {
+    if (ageMs >= WIND_DATA_EXPIRED_MS) return WIND_DATA_EXPIRED;
+    if (ageMs >= WIND_DATA_STALE_MS) return WIND_DATA_STALE;
+    return WIND_DATA_FRESH;
+}
+
+long WeatherPoller::getWindDataAgeS() {
+    if (_lastSuccessTime.load() == 0) return -1;
+    return (long)(windDataAgeMs() / 1000);
+}
+
+const char* WeatherPoller::getWindDataStateString() {
+    if (!_windSafetyEnabled.load()) return "OFF";
+    switch (classifyWindDataAge(windDataAgeMs())) {
+        case WIND_DATA_EXPIRED: return "EXPIRED";
+        case WIND_DATA_STALE:   return "STALE";
+        default:                return "FRESH";
+    }
+}
+
+// Log data-age transitions (weather task only; wind safety enabled)
+void WeatherPoller::logWindDataState(int state, unsigned long ageMs, bool everFetched) {
+    unsigned long now = millis();
+    bool changed = (state != _loggedWindDataState);
+    bool reminder = !changed && state == WIND_DATA_STALE &&
+                    (now - _lastStaleLogMs >= WIND_DATA_STALE_LOG_INTERVAL_MS);
+
+    if ((changed || reminder) && state == WIND_DATA_STALE) {
+        if (everFetched) {
+            _logger.warn("Wind data is " + String(ageMs / 60000) +
+                         " min old (weather updates failing) - wind safety is using the stored forecast");
+        } else {
+            _logger.warn("No weather data since boot (" + String(ageMs / 60000) +
+                         " min) - wind safety cannot check the wind");
+        }
+        _lastStaleLogMs = now;
+    } else if (changed && state == WIND_DATA_EXPIRED) {
+        _logger.warn("No weather data for " + String(ageMs / 60000) + " min - wind unknown, wind stow required");
+    } else if (changed && state == WIND_DATA_FRESH &&
+               (_loggedWindDataState == WIND_DATA_STALE || _loggedWindDataState == WIND_DATA_EXPIRED)) {
+        _logger.info("Wind data is fresh again - wind safety is using live conditions");
+    }
+    _loggedWindDataState = state;
+}
+
+void WeatherPoller::updateWindSafetyStatus(bool afterPoll) {
     if (!_windSafetyEnabled) {
         setEmergencyStowState(false, "");
+        _loggedWindDataState = WIND_DATA_OFF;
         return;
     }
-    
+
+    unsigned long ageMs = windDataAgeMs();
+    bool everFetched = (_lastSuccessTime.load() != 0);
+    int state = classifyWindDataAge(ageMs);
+    logWindDataState(state, ageMs, everFetched);
+
+    if (state == WIND_DATA_EXPIRED) {
+        applyExpiredWindData();
+        return;
+    }
+    if (state == WIND_DATA_STALE) {
+        if (everFetched) applyStaleWindData(ageMs);
+        return;
+    }
+
+    // FRESH
     if (!isDataValid()) {
-        _logger.warn("Cannot update wind safety - no valid weather data");
+        // Waiting for the first fetch is normal; data cleared since (polling
+        // disabled, location or key changed) is worth one line
+        if (everFetched && !_noDataLogged) {
+            _logger.warn("Cannot update wind safety - no valid weather data");
+            _noDataLogged = true;
+        }
         return;
     }
-    
-    bool currentConditionsTriggered = checkCurrentWindConditions();
-    bool forecastConditionsTriggered = checkForecastWindConditions();
+    _noDataLogged = false;
+
+    bool currentConditionsTriggered = checkCurrentWindConditions(afterPoll);
+    bool forecastConditionsTriggered = checkForecastWindConditions(afterPoll);
     
     if (currentConditionsTriggered || forecastConditionsTriggered) {
         const char* reason;
@@ -330,17 +493,78 @@ void WeatherPoller::updateWindSafetyStatus() {
 }
 
 
-bool WeatherPoller::checkCurrentWindConditions() {
+// Stored data is STALE: the stow can only be added, never cleared. Forecast
+// index i was "next hour + i" at fetch time, and hour boundaries are not
+// aligned with the fetch, so with j = whole hours since the fetch the hours
+// that can be "now" or "next" are indices j-1, j and j+1 (clipped to 0..2).
+void WeatherPoller::applyStaleWindData(unsigned long ageMs) {
+    if (getWindSafetyData().emergencyStowActive) return;  // an active stow stays as it is
+
     WeatherData data = getWeatherData();
-    
+    if (!data.dataValid) return;  // stored data cleared: nothing to go on
+
     float speedThreshold = _windSpeedThreshold.load();
     float gustThreshold = _windGustThreshold.load();
-    
+    int j = (int)(ageMs / HOUR_MS);
+    int first = max(0, j - 1);
+    int last = min(2, j + 1);
+    for (int i = first; i <= last; i++) {
+        if (data.forecastTimes[i][0] == '\0') continue;  // no entry
+        if (data.forecastWindSpeed[i] > speedThreshold || data.forecastWindGust[i] > gustThreshold) {
+            _logger.info("Stored forecast for " + String(data.forecastTimes[i]) + " exceeds thresholds - Speed: " +
+                         String(data.forecastWindSpeed[i], 1) + " km/h (limit: " + String(speedThreshold, 1) +
+                         "), Gust: " + String(data.forecastWindGust[i], 1) + " km/h (limit: " +
+                         String(gustThreshold, 1) + ")");
+            char reason[64];
+            snprintf(reason, sizeof(reason), "Weather data %lu min old - forecast wind exceeds thresholds",
+                     ageMs / 60000UL);
+            setEmergencyStowState(true, reason, true,
+                                  calculateOptimalStowDirection(data.forecastWindDirection[i]));
+            return;
+        }
+    }
+}
+
+// Stored data is EXPIRED: wind unknown -> stow. An already active stow keeps
+// its reason and direction. Direction: the most recent one we have (last
+// forecast entry, else the current conditions); none if there is no data.
+void WeatherPoller::applyExpiredWindData() {
+    if (getWindSafetyData().emergencyStowActive) return;
+
+    WeatherData data = getWeatherData();
+    bool directionValid = false;
+    float windDirection = 0.0f;
+    if (data.dataValid) {
+        for (int i = 2; i >= 0; i--) {
+            if (data.forecastTimes[i][0] != '\0') {
+                windDirection = data.forecastWindDirection[i];
+                directionValid = true;
+                break;
+            }
+        }
+        if (!directionValid && data.currentTime[0] != '\0') {
+            windDirection = data.currentWindDirection;
+            directionValid = true;
+        }
+    }
+
+    char reason[64];
+    snprintf(reason, sizeof(reason), "No weather data for %lu h - wind unknown", WIND_DATA_EXPIRED_MS / HOUR_MS);
+    setEmergencyStowState(true, reason, directionValid,
+                          directionValid ? calculateOptimalStowDirection(windDirection) : 0.0f);
+}
+
+bool WeatherPoller::checkCurrentWindConditions(bool logDetails) {
+    WeatherData data = getWeatherData();
+
+    float speedThreshold = _windSpeedThreshold.load();
+    float gustThreshold = _windGustThreshold.load();
+
     bool speedExceeded = data.currentWindSpeed > speedThreshold;
     bool gustExceeded = data.currentWindGust > gustThreshold;
-    
+
     if (speedExceeded || gustExceeded) {
-        _logger.info("Current wind conditions exceed thresholds - Speed: " + 
+        if (logDetails) _logger.info("Current wind conditions exceed thresholds - Speed: " + 
                     String(data.currentWindSpeed, 1) + " km/h (limit: " + String(speedThreshold, 1) + 
                     "), Gust: " + String(data.currentWindGust, 1) + " km/h (limit: " + String(gustThreshold, 1) + ")");
         return true;
@@ -349,15 +573,15 @@ bool WeatherPoller::checkCurrentWindConditions() {
     return false;
 }
 
-bool WeatherPoller::checkForecastWindConditions() {
+bool WeatherPoller::checkForecastWindConditions(bool logDetails) {
     WeatherData data = getWeatherData();
-    
+
     float speedThreshold = _windSpeedThreshold.load();
     float gustThreshold = _windGustThreshold.load();
-    
+
     // Check next hour forecast (index 0)
     if (data.forecastWindSpeed[0] > speedThreshold || data.forecastWindGust[0] > gustThreshold) {
-        _logger.info("Next hour forecast exceeds thresholds - Speed: " + 
+        if (logDetails) _logger.info("Next hour forecast exceeds thresholds - Speed: " + 
                     String(data.forecastWindSpeed[0], 1) + " km/h (limit: " + String(speedThreshold, 1) + 
                     "), Gust: " + String(data.forecastWindGust[0], 1) + " km/h (limit: " + String(gustThreshold, 1) + ")");
         return true;
@@ -375,25 +599,32 @@ void WeatherPoller::setEmergencyStowState(bool active, const char* reason) {
         WeatherData data = getWeatherData();  // Takes and releases _weatherDataMutex
         stowDirection = calculateOptimalStowDirection(data.currentWindDirection);
     }
-    
+    setEmergencyStowState(active, reason, true, stowDirection);
+}
+
+// Takes only _windSafetyMutex: callers fetch any weather data beforehand
+void WeatherPoller::setEmergencyStowState(bool active, const char* reason, bool directionValid, float stowDirection) {
     if (_windSafetyMutex != NULL && xSemaphoreTake(_windSafetyMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         bool wasActive = _windSafetyData.emergencyStowActive;
-        
+
         _windSafetyData.emergencyStowActive = active;
         safeCopy(_windSafetyData.stowReason, reason, sizeof(_windSafetyData.stowReason));
-        
+
         if (active) {
-            _windSafetyData.currentStowDirection = stowDirection;
-            
+            _windSafetyData.currentStowDirection = directionValid ? stowDirection : 0.0f;
+            _windSafetyData.stowDirectionValid = directionValid;
+
             if (!wasActive) {
                 _logger.warn("EMERGENCY WIND STOW ACTIVATED: " + String(reason) +
-                           " - Stow direction: " + String(stowDirection, 1) + "°");
+                           (directionValid ? " - Stow direction: " + String(stowDirection, 1) + "°"
+                                           : String(" - wind direction unknown, AZ holds its current position")));
             }
         } else {
             if (wasActive) {
                 _logger.info("Emergency wind stow deactivated - conditions have improved");
             }
             _windSafetyData.currentStowDirection = 0.0;
+            _windSafetyData.stowDirectionValid = true;
         }
         
         xSemaphoreGive(_windSafetyMutex);

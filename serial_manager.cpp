@@ -20,6 +20,7 @@
 
 #include "serial_manager.h"
 #include "wifi_manager.h"
+#include "weather_poller.h"
 
 // =============================================================================
 // CONSTRUCTOR AND INITIALIZATION
@@ -253,6 +254,10 @@ bool SerialManager::processCalibrationCommands() {
 
 void SerialManager::setWiFiManager(WiFiManager* wm) {
     _wifiManager = wm;
+}
+
+void SerialManager::setWeatherPoller(WeatherPoller* wp) {
+    _weatherPoller = wp;
 }
 
 bool SerialManager::processWiFiCommands(const String& input) {
@@ -507,6 +512,13 @@ void SerialManager::printStatusInfo() {
     Serial.println("Bad Angle Error: " + String(_motorSensorCtrl.badAngleFlag ? "TRUE" : "FALSE"));
     Serial.println("Magnet Error: " + String(_motorSensorCtrl.magnetFault ? "TRUE" : "FALSE"));
     Serial.println("Fault Tripped: " + String(_motorSensorCtrl.global_fault ? "TRUE" : "FALSE"));
+    Serial.println("Wind Stow Active: " + String(_motorSensorCtrl.isWindStowActive() ? "TRUE" : "FALSE"));
+    Serial.println("Wind Stow Status: " + String(_motorSensorCtrl.getWindStowStatus()));
+    if (_weatherPoller) {
+        long windAgeS = _weatherPoller->getWindDataAgeS();
+        Serial.println("Wind Data Age: " + (windAgeS < 0 ? String("never") : String(windAgeS) + " s") +
+                       " (" + String(_weatherPoller->getWindDataStateString()) + ")");
+    }
     Serial.println("AZ Motor Latched: " + String(_motorSensorCtrl._isAzMotorLatched ? "TRUE" : "FALSE"));
     Serial.println("EL Motor Latched: " + String(_motorSensorCtrl._isElMotorLatched ? "TRUE" : "FALSE"));
     Serial.println("Serial Active: " + String(serialActive ? "TRUE" : "FALSE"));

@@ -67,6 +67,7 @@ struct WindSafetyData {
     bool emergencyStowActive = false;
     bool forecastStowActive = false;  // Keep this if you use it elsewhere
     float currentStowDirection = 0.0;
+    bool stowDirectionValid = true;   // false: wind direction unknown (no data) - AZ holds its current position
     char stowReason[64] = "";
 };
 
@@ -123,6 +124,14 @@ public:
     float calculateOptimalStowDirection(float windDirection);
     float getWindBasedHomePosition();
 
+    // Wind data age, measured from the rotator's last SUCCESSFUL fetch (never
+    // the API's own observation time); if there has never been one, from boot.
+    // FRESH: live logic. STALE: the stored forecast can add a stow, nothing
+    // clears one. EXPIRED: wind unknown -> stow.
+    void evaluateWindSafety();              // periodic, rate-limited; weather task only
+    long getWindDataAgeS();                 // seconds since the last successful fetch, -1 = never
+    const char* getWindDataStateString();   // "FRESH"/"STALE"/"EXPIRED", "OFF" if wind safety is disabled
+
 private:
     // Dependencies
     Preferences& _preferences;
@@ -149,16 +158,30 @@ private:
     // Timing constants
     static constexpr unsigned long POLL_INTERVAL_MS = 300000;       // 5 minutes
     static constexpr unsigned long RETRY_INTERVAL_MS = 60000;       // 60 seconds on error
-    static constexpr unsigned long HTTP_CONNECT_TIMEOUT_MS = 15000; // 15s for TCP+TLS handshake
-    static constexpr unsigned long HTTP_READ_TIMEOUT_MS = 30000;    // 30s for data transfer
-    static constexpr unsigned long TRUNCATION_RETRY_MS = 10000;     // 10s retry after truncation
+    static constexpr unsigned long FIRST_POLL_DELAY_MS = 5000;      // first attempt waits for the system to settle
+    static constexpr unsigned long HTTP_CONNECT_TIMEOUT_MS = 15000; // 15s for the TCP connect
+    static constexpr unsigned long HTTP_READ_TIMEOUT_MS = 30000;    // 30s max without data (fits HTTPClient's uint16_t)
+    static constexpr size_t JSON_HEAP_LIMIT = 32768;                // cap on the filtered reply's heap (~10-15 KB expected)
+
+    // Wind data age limits (see evaluateWindSafety)
+    static constexpr unsigned long WIND_DATA_STALE_MS = 15UL * 60UL * 1000UL;        // three missed 5-min polls
+    static constexpr unsigned long WIND_DATA_EXPIRED_MS = 3UL * 60UL * 60UL * 1000UL; // the stored forecast covers 3 hours
+    static constexpr unsigned long WIND_EVAL_INTERVAL_MS = 5000;
+    static constexpr unsigned long WIND_DATA_STALE_LOG_INTERVAL_MS = 15UL * 60UL * 1000UL;
+    static constexpr unsigned long HOUR_MS = 3600000UL;
+    enum WindDataState { WIND_DATA_OFF = 0, WIND_DATA_FRESH, WIND_DATA_STALE, WIND_DATA_EXPIRED };
 
     // State variables
     std::atomic<unsigned long> _lastPollTime{0};
     std::atomic<unsigned long> _lastSuccessTime{0};
     std::atomic<bool> _forceUpdate{false};
-    std::atomic<bool> _lastPollWasTruncation{false};
-    
+
+    // Wind data age bookkeeping (weather task only)
+    unsigned long _lastWindEvalMs = 0;              // 0 = not evaluated yet
+    unsigned long _lastStaleLogMs = 0;
+    int _loggedWindDataState = WIND_DATA_OFF;       // last state reported in the log
+    bool _noDataLogged = false;                     // "no valid weather data" logged once
+
     // Thread synchronization
     SemaphoreHandle_t _weatherDataMutex = NULL;
     SemaphoreHandle_t _apiKeyMutex = NULL;
@@ -169,15 +192,13 @@ private:
     WindSafetyData _windSafetyData;
 
     // WiFiClient created fresh per-request in pollWeatherData() to avoid
-    // stale-socket errors when the server closes the idle connection.
-
-    // Pre-allocated response buffer — lives in BSS, zero heap cost.
-    // TLS reads into this, then TLS is freed before JSON parsing.
-    static constexpr size_t RESPONSE_BUF_SIZE = 12288;
-    char _responseBuf[RESPONSE_BUF_SIZE];
+    // stale-socket errors when the server closes the idle connection. The
+    // reply (plain HTTP/1.0) is parsed straight from the socket through a
+    // filter, so no response buffer is needed.
 
     // Core functionality helpers
     bool shouldPollWeather();
+    void pollAndUpdate(bool wifiConnected);
     bool pollWeatherData();
     const char* buildApiUrl();
     
@@ -188,10 +209,16 @@ private:
     void setErrorState(const char* error);
     
     // Wind safety helpers
-    void updateWindSafetyStatus();
-    bool checkCurrentWindConditions();
-    bool checkForecastWindConditions();
+    void updateWindSafetyStatus(bool afterPoll);
+    bool checkCurrentWindConditions(bool logDetails);
+    bool checkForecastWindConditions(bool logDetails);
+    void applyStaleWindData(unsigned long ageMs);
+    void applyExpiredWindData();
+    void logWindDataState(int state, unsigned long ageMs, bool everFetched);
+    unsigned long windDataAgeMs();
+    int classifyWindDataAge(unsigned long ageMs);
     void setEmergencyStowState(bool active, const char* reason);
+    void setEmergencyStowState(bool active, const char* reason, bool directionValid, float stowDirection);
     
     // Weather condition helpers
     bool isThunderstormCode(int code);

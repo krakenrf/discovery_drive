@@ -408,22 +408,10 @@ void MotorSensorController::runSafetyLoop() {
         bool elActive = isAxisDriven(false);
         int activePowerThreshold = powerThresholdFor(azActive, elActive);
 
-        // Don't evaluate new power/voltage faults on untrusted data: while every
-        // driven axis is stopped by a sensor hold (and for a settle time after it
-        // clears, so the INA219 averages refresh), or when the INA219 has produced
-        // no valid sample recently. If one axis is held but the other is driven,
-        // keep jam protection for the driven axis.
-        // An axis stopped only by the low-voltage hold still counts as driven here,
-        // otherwise a sensor hold on the other axis would freeze the voltage
-        // evaluation and the low-voltage hold could never clear.
-        bool anyHold = i2cErrorFlag_az.load() || i2cErrorFlag_el.load();
-        unsigned long lastHoldMs = _lastSensorHoldMs.load();
-        bool holdRecent = _sensorHoldSeen.load() && (millis() - lastHoldMs < POWER_CHECK_SETTLE_MS);
-        bool azWanted = isAxisDriven(true, true);
-        bool elWanted = isAxisDriven(false, true);
-        bool busSuspect = holdRecent && (!anyHold || (!azWanted && !elWanted));
-        bool dataStale = !ina219Manager.isDataFresh(POWER_DATA_MAX_AGE_MS);
-        bool powerChecksSuspended = busSuspect || dataStale;
+        // Don't evaluate new power/voltage faults on untrusted data (see
+        // arePowerChecksSuspended())
+        bool dataStale = false;
+        bool powerChecksSuspended = arePowerChecksSuspended(dataStale);
 
         if (dataStale) {
             unsigned long nowMs = millis();
@@ -610,29 +598,47 @@ void MotorSensorController::runSafetyLoop() {
             hasNewErrors = true;
         }
     } else {
-        // During emergency wind stow, log power consumption but don't fault
+        // During emergency wind stow the normal power/voltage faults are not
+        // evaluated; a power ceiling and a progress watchdog bound the attempt
+        // instead (serviceWindStowWatchdog). Latched power faults stay latched
+        // and are ignored for the stow by isFaultBlockingMotion().
         float powerValue = ina219Manager.getPower();
         float loadVoltageValue = ina219Manager.getLoadVoltage();
         
         static unsigned long lastStowPowerLog = 0;
         if (millis() - lastStowPowerLog > 2000) { // Log every 2 seconds during stow
             _logger.info("EMERGENCY STOW - Power: " + String(powerValue, 1) + "W, Voltage: " + 
-                        String(loadVoltageValue, 1) + "V (safety limits bypassed)");
+                        String(loadVoltageValue, 1) + "V (stow power ceiling " +
+                        String(STOW_POWER_LIMIT_FACTOR, 0) + "x normal limit)");
             lastStowPowerLog = millis();
         }
-        
-        // Reset power/voltage faults during emergency stow to allow movement
-        overPowerFault = false;
-        lowVoltageFault = false;
-        // Low-voltage hold too; evaluation starts fresh after the stow (trip
-        // window and hold counter are kept)
+
+        // An over-power backoff interrupted by the stow ends here, with the
+        // fault it was heading for
+        if (_overPowerBackoff) {
+            _overPowerBackoff = false;
+            _overPowerBackoffAz = false;
+            _overPowerBackoffEl = false;
+            overPowerFault = true;
+            _logger.warn("OVER POWER: Backoff interrupted by wind stow - fault latched");
+        }
+        _overPowerStartTime = 0;
+        if (overPowerFault || lowVoltageFault) {
+            global_fault = true;  // stays latched after the stow
+        }
+
+        // Low-voltage hold is not applied during the stow; evaluation starts
+        // fresh after it (trip window and hold counter are kept)
         lowVoltageHold = false;
         _lowVoltageBelowSince = 0;
         _lowVoltageOkSince = 0;
     }
 
-    // Emergency stop on fault (except in calibration mode, wind stow mode, and wind tracking mode)
-    if (global_fault && !calMode && !_windStowActive && !_windTrackingActive) {
+    serviceWindStowWatchdog();
+
+    // Emergency stop on fault (except in calibration mode and wind tracking mode;
+    // during a wind stow only for faults the stow may not override)
+    if (global_fault && !calMode && (!_windStowActive || hasHardFault()) && !_windTrackingActive) {
         setPWM(_pwm_pin_el, 255);
         setPWM(_pwm_pin_az, 255);
         errorText += "EMERGENCY ALL STOP. RESTART ESP32 TO CLEAR FAULTS.\n";
@@ -661,7 +667,18 @@ void MotorSensorController::updateWindStowStatus() {
     WindSafetyData windSafetyData = _weatherPoller->getWindSafetyData();
     
     if (windSafetyData.emergencyStowActive) {
-        setWindStowActive(true, windSafetyData.stowReason, windSafetyData.currentStowDirection);
+        bool activated = setWindStowActive(true, windSafetyData.stowReason, windSafetyData.currentStowDirection,
+                                           windSafetyData.stowDirectionValid);
+        // Wind direction unknown: hold AZ at its present position (once, at
+        // activation; performWindStow() then leaves the AZ setpoint alone) rather
+        // than let it finish an earlier move. If the AZ sensor is in hold or not
+        // ready, its angle is not trustworthy: the setpoint is left as it is (the
+        // axis is stopped by the hold anyway, and resumes toward that setpoint
+        // when the hold clears).
+        if (activated && !windSafetyData.stowDirectionValid &&
+            !i2cErrorFlag_az.load() && azSensorReady.load()) {
+            setSetPointAzInternal(getCorrectedAngleAz());
+        }
         performWindStow();
     } else {
         setWindStowActive(false, "", 0.0);
@@ -669,34 +686,54 @@ void MotorSensorController::updateWindStowStatus() {
 }
 
 
-void MotorSensorController::setWindStowActive(bool active, const char* reason, float direction) {
+bool MotorSensorController::setWindStowActive(bool active, const char* reason, float direction, bool directionValid) {
+    bool activated = false;
     if (_windStowMutex != NULL && xSemaphoreTake(_windStowMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         bool wasActive = _windStowActive;
+        activated = active && !wasActive;
+
+        if (active && !wasActive) {
+            // New stow: one fresh attempt (failure flags cleared before the stow
+            // becomes visible to the other tasks)
+            _windStowFailedAz = false;
+            _windStowFailedEl = false;
+            _windStowGeneration.fetch_add(1);
+        }
 
         _windStowActive = active;
         safeCopy(_windStowReason, reason, sizeof(_windStowReason));
         _windStowDirection = direction;
+        _windStowDirectionValid = directionValid;
 
         if (active && !wasActive) {
-            _logger.warn("EMERGENCY WIND STOW ACTIVATED: " + String(reason) +
-                       " - Moving to safe direction: " + String(direction, 1) + "°");
-            _logger.warn("POWER SAFETY OVERRIDES ENABLED - Power and voltage limits bypassed for emergency stow");
+            if (directionValid) {
+                _logger.warn("EMERGENCY WIND STOW ACTIVATED: " + String(reason) +
+                           " - Moving to safe direction: " + String(direction, 1) + "°");
+            } else {
+                _logger.warn("EMERGENCY WIND STOW ACTIVATED: " + String(reason) +
+                           " - wind direction unknown, AZ holds its current position, EL stowing");
+            }
+            _logger.warn("POWER SAFETY OVERRIDES ENABLED - power limits raised to a stow ceiling of " +
+                         String(STOW_POWER_LIMIT_FACTOR, 0) + "x normal, with stall detection (axis stopped if it moves less than " +
+                         String(STOW_PROGRESS_MIN_DEG, 0) + "° in " + String(STOW_PROGRESS_TIMEOUT_MS / 1000) + " s)");
             _logger.warn("Using emergency motor gains - AZ P=" + String(EMERGENCY_STOW_P_AZ) + 
                        ", EL P=" + String(EMERGENCY_STOW_P_EL));
-            
-            // Clear any existing power/voltage faults to allow emergency movement
-            overPowerFault = false;
-            lowVoltageFault = false;
-            // Low-voltage hold too (also ignored by isAxisMotionBlocked() during the
-            // stow). Its timers are safety-task-only and are reset by runSafetyLoop().
-            lowVoltageHold = false;
 
+            // Latched power/voltage faults are kept (ignored for the stow by
+            // isFaultBlockingMotion()). The low-voltage hold is cleared (also
+            // ignored by isAxisMotionBlocked() during the stow); its timers are
+            // safety-task-only and are reset by runSafetyLoop().
+            lowVoltageHold = false;
+            
         } else if (!active && wasActive) {
+            _windStowFailedAz = false;
+            _windStowFailedEl = false;
             _logger.info("Emergency wind stow deactivated - normal operation and safety limits resumed");
         }
         
         xSemaphoreGive(_windStowMutex);
     }
+    return activated;
 }
 
 void MotorSensorController::performWindStow() {
@@ -708,17 +745,21 @@ void MotorSensorController::performWindStow() {
     // (prevents nested mutex deadlock: _windStowMutex → _setPointMutex)
     float stowAz = 0.0f;
     float stowEl = 0.0f;
+    bool azValid = false;
     bool gotValues = false;
 
     if (_windStowMutex != NULL && xSemaphoreTake(_windStowMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         stowAz = _windStowDirection;
+        azValid = _windStowDirectionValid;
         stowEl = 0.0f;
         gotValues = true;
         xSemaphoreGive(_windStowMutex);
     }
 
     if (gotValues) {
-        setSetPointAzInternal(stowAz);
+        // Wind direction unknown: leave the AZ setpoint alone (EL still stows;
+        // AZ was set to hold its position at activation, see updateWindStowStatus)
+        if (azValid) setSetPointAzInternal(stowAz);
         setSetPointElInternal(stowEl);
     }
 }
@@ -735,10 +776,150 @@ WindStowState MotorSensorController::getWindStowState() {
         state.active = _windStowActive.load();
         safeCopy(state.reason, _windStowReason, sizeof(state.reason));
         state.direction = _windStowDirection;
+        state.directionValid = _windStowDirectionValid;
         xSemaphoreGive(_windStowMutex);
     }
 
     return state;
+}
+
+bool MotorSensorController::hasHardFault() const {
+    return badAngleFlag.load() || magnetFault.load() || outOfBoundsFault.load() || overSpinFault.load();
+}
+
+bool MotorSensorController::isFaultBlockingMotion() const {
+    if (!global_fault.load()) return false;
+    // A wind stow may move with only power faults latched (bounded by the stow
+    // power ceiling and progress watchdog), never with a hard fault
+    if (_windStowActive.load() && !calMode.load() && !hasHardFault()) return false;
+    return true;
+}
+
+const char* MotorSensorController::getWindStowStatus() const {
+    if (!_windStowActive.load()) return "";
+    if (hasHardFault()) return "BLOCKED BY FAULT";
+    bool failedAz = _windStowFailedAz.load();
+    bool failedEl = _windStowFailedEl.load();
+    if (failedAz && failedEl) return "FAILED AZ+EL";
+    if (failedAz) return "FAILED AZ";
+    if (failedEl) return "FAILED EL";
+    // MOVING while either axis still has to reach its stow position (also while
+    // it is briefly stopped, e.g. by a sensor hold); STOWED once both are there
+    bool azPending = setPointState_az.load() && !_isAzMotorLatched.load();
+    bool elPending = setPointState_el.load() && !_isElMotorLatched.load();
+    return (azPending || elPending) ? "MOVING" : "STOWED";
+}
+
+// INA219 data is not trusted for power/voltage decisions while every driven axis
+// is stopped by a sensor hold (and for a settle time after it clears, so the
+// INA219 averages refresh), or when the INA219 has produced no valid sample
+// recently. If one axis is held but the other is driven, keep jam protection for
+// the driven axis. An axis stopped only by the low-voltage hold still counts as
+// driven here, otherwise a sensor hold on the other axis would freeze the voltage
+// evaluation and the low-voltage hold could never clear. Safety task.
+bool MotorSensorController::arePowerChecksSuspended(bool& dataStale) {
+    bool anyHold = i2cErrorFlag_az.load() || i2cErrorFlag_el.load();
+    unsigned long lastHoldMs = _lastSensorHoldMs.load();
+    bool holdRecent = _sensorHoldSeen.load() && (millis() - lastHoldMs < POWER_CHECK_SETTLE_MS);
+    bool azWanted = isAxisDriven(true, true);
+    bool elWanted = isAxisDriven(false, true);
+    bool busSuspect = holdRecent && (!anyHold || (!azWanted && !elWanted));
+    dataStale = !ina219Manager.isDataFresh(POWER_DATA_MAX_AGE_MS);
+    return busSuspect || dataStale;
+}
+
+// Wind stow limits (safety task): progress watchdog per axis and a power
+// ceiling. A failed axis is stopped for the rest of this stow
+// (isAxisMotionBlocked); the next stow activation gets a fresh attempt.
+void MotorSensorController::serviceWindStowWatchdog() {
+    uint32_t generation = _windStowGeneration.load();
+    bool newStow = (generation != _stowSeenGeneration);
+    bool active = _windStowActive.load() && !calMode.load();
+    if (newStow || !active) {
+        _stowRefValid[0] = false;
+        _stowRefValid[1] = false;
+        _stowOverPowerStart = 0;
+        if (newStow) {
+            _stowSeenGeneration = generation;
+            _stowBlockedLogged = false;
+        }
+        if (!active) return;
+    }
+
+    if (hasHardFault()) {
+        if (!_stowBlockedLogged) {
+            _stowBlockedLogged = true;
+            _logger.error("WIND STOW BLOCKED by fault - rotator cannot move");
+        }
+        _stowRefValid[0] = false;
+        _stowRefValid[1] = false;
+        _stowOverPowerStart = 0;
+        return;
+    }
+
+    checkStowAxisProgress(0, isAxisDriven(true), getCorrectedAngleAz(), getErrorAz(), "AZ", _windStowFailedAz);
+    checkStowAxisProgress(1, isAxisDriven(false), getCorrectedAngleEl(), getErrorEl(), "EL", _windStowFailedEl);
+
+    // Power ceiling: STOW_POWER_LIMIT_FACTOR x the normal threshold for the
+    // axes being driven, sustained for OVER_POWER_FAULT_MS. No backoff move.
+    bool dataStale = false;
+    bool azDriven = isAxisDriven(true);
+    bool elDriven = isAxisDriven(false);
+    if (arePowerChecksSuspended(dataStale) || (!azDriven && !elDriven)) {
+        _stowOverPowerStart = 0;
+        return;
+    }
+    float ceiling = STOW_POWER_LIMIT_FACTOR * powerThresholdFor(azDriven, elDriven);
+    float power = ina219Manager.getPower();
+    if (power > ceiling) {
+        unsigned long now = millis();
+        if (_stowOverPowerStart == 0) {
+            _stowOverPowerStart = now;
+        } else if (now - _stowOverPowerStart >= OVER_POWER_FAULT_MS) {
+            _stowOverPowerStart = 0;
+            if (azDriven) _windStowFailedAz = true;
+            if (elDriven) _windStowFailedEl = true;
+            _logger.error("WIND STOW FAILED: power " + String(power, 1) + "W above the stow ceiling " +
+                          String(ceiling, 1) + "W - motors stopped");
+        }
+    } else {
+        _stowOverPowerStart = 0;
+    }
+}
+
+// Progress watchdog for one axis (safety task). Runs while the axis is driven
+// for the stow and still >= STOW_PROGRESS_MIN_ERROR_DEG from its target, so the
+// slow final approach cannot trip it. The reference restarts whenever the axis
+// is not driven (reached target, latched, sensor hold, ...).
+void MotorSensorController::checkStowAxisProgress(int idx, bool driven, float angle, double error,
+                                                  const char* name, std::atomic<bool>& failed) {
+    if (!driven || failed.load() || isnan(angle) || isnan(error) ||
+        fabs(error) < STOW_PROGRESS_MIN_ERROR_DEG) {
+        _stowRefValid[idx] = false;
+        return;
+    }
+
+    unsigned long now = millis();
+    if (!_stowRefValid[idx]) {
+        _stowRefValid[idx] = true;
+        _stowRefAngle[idx] = angle;
+        _stowRefMs[idx] = now;
+        return;
+    }
+
+    // Wrap-aware: AZ crosses 0/360, and EL reads e.g. 359.9 for -0.1
+    float moved = fabsf(angle - _stowRefAngle[idx]);
+    if (moved > 180.0f) moved = 360.0f - moved;
+
+    if (moved >= STOW_PROGRESS_MIN_DEG) {
+        _stowRefAngle[idx] = angle;
+        _stowRefMs[idx] = now;
+    } else if (now - _stowRefMs[idx] >= STOW_PROGRESS_TIMEOUT_MS) {
+        failed = true;
+        _stowRefValid[idx] = false;
+        _logger.error("WIND STOW FAILED: " + String(name) + " moved less than " + String(STOW_PROGRESS_MIN_DEG, 0) +
+                      "° in " + String(STOW_PROGRESS_TIMEOUT_MS / 1000) + " s - axis stopped (possible jam)");
+    }
 }
 
 
@@ -1327,7 +1508,7 @@ MotorSensorController::SpeedResult MotorSensorController::calculateTargetSpeed(
 void MotorSensorController::applyMotorOutput(const AxisConfig& cfg, AxisState& axis,
                                               int targetSpeed, double error, int minSpeed) {
     // Normal motor control
-    if (axis.setPointState->load() && !global_fault && !axis.isMotorLatched->load() &&
+    if (axis.setPointState->load() && !isFaultBlockingMotion() && !axis.isMotorLatched->load() &&
         !isAxisMotionBlocked(axis)) {
         axis.currentSpeed = targetSpeed;
         setPWM(cfg.pwmPin, targetSpeed);
@@ -2491,20 +2672,24 @@ bool MotorSensorController::isAxisMotionBlocked(const AxisState& axis, bool igno
     // Non-latching motion block: sensor hold, sensor not ready yet, no power
     // monitoring (INA219 unavailable) or low-voltage hold. The last two are not
     // applied during emergency wind stow, where power/voltage limits are bypassed
-    // by design. Calibration-mode jogging is not affected.
+    // by design. During a stow, an axis whose stow attempt failed (no progress or
+    // over the stow power ceiling) is stopped for the rest of that stow.
+    // Calibration-mode jogging is not affected.
     if (axis.i2cErrorFlag->load() || !axis.sensorReady->load()) return true;
     if (!ina219Manager.isSensorAvailable() && !_windStowActive.load()) return true;
     if (!ignoreLowVoltageHold && lowVoltageHold.load() && !_windStowActive.load()) return true;
+    if (_windStowActive.load() &&
+        (&axis == &_az ? _windStowFailedAz.load() : _windStowFailedEl.load())) return true;
     return false;
 }
 
 bool MotorSensorController::isAxisDriven(bool azimuth, bool ignoreLowVoltageHold) {
     // An axis whose motion is blocked has its motor stopped, so it does not count as active
     if (azimuth) {
-        return setPointState_az.load() && !_isAzMotorLatched.load() && !global_fault.load() &&
+        return setPointState_az.load() && !_isAzMotorLatched.load() && !isFaultBlockingMotion() &&
                !isAxisMotionBlocked(_az, ignoreLowVoltageHold);
     }
-    return setPointState_el.load() && !_isElMotorLatched.load() && !global_fault.load() &&
+    return setPointState_el.load() && !_isElMotorLatched.load() && !isFaultBlockingMotion() &&
            !isAxisMotionBlocked(_el, ignoreLowVoltageHold);
 }
 
@@ -2527,14 +2712,14 @@ int MotorSensorController::getMotorSpeedPctAz() const {
     // PWM 0 = full speed, 255 = stopped. currentSpeed is the actual PWM value.
     // When motor is stopped, currentSpeed = MIN_AZ_SPEED but PWM pin is set to 255.
     // Report based on active state: if not active, 0%.
-    if (!setPointState_az.load() || _isAzMotorLatched.load() || global_fault.load() ||
+    if (!setPointState_az.load() || _isAzMotorLatched.load() || isFaultBlockingMotion() ||
         isAxisMotionBlocked(_az)) return 0;
     int pct = (int)(100.0f * (1.0f - (float)_az.currentSpeed / 255.0f));
     return constrain(pct, 0, 100);
 }
 
 int MotorSensorController::getMotorSpeedPctEl() const {
-    if (!setPointState_el.load() || _isElMotorLatched.load() || global_fault.load() ||
+    if (!setPointState_el.load() || _isElMotorLatched.load() || isFaultBlockingMotion() ||
         isAxisMotionBlocked(_el)) return 0;
     int pct = (int)(100.0f * (1.0f - (float)_el.currentSpeed / 255.0f));
     return constrain(pct, 0, 100);
