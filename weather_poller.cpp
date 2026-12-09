@@ -66,6 +66,86 @@ static void maskApiKey(const char* url, char* out, size_t outSize) {
     snprintf(out, outSize, "%.*s***%s", (int)(key + 4 - url), url, rest ? rest : "");
 }
 
+// ArduinoJson reader (any class with read()/readBytes() works) for the reply
+// body. It reads the client in small chunks without blocking and ends the
+// input (read() returns -1) when:
+//  - the peer has closed and everything it sent has been consumed. A read that
+//    returns 0 means nothing is buffered locally or in the socket; connected()
+//    then peeks the socket, so data that arrived meanwhile keeps it "connected"
+//    and is read on the next pass - nothing sent before the close is lost;
+//  - no data has arrived for stallMs;
+//  - the whole body has taken longer than totalMs.
+// It yields while waiting and records why it stopped. Weather task stack only.
+class ReplyBodyReader {
+public:
+    enum StopReason { NONE = 0, CLOSED, STALLED, TOO_SLOW };
+
+    ReplyBodyReader(NetworkClient& client, unsigned long stallMs, unsigned long totalMs)
+        : _client(client), _stallMs(stallMs), _totalMs(totalMs),
+          _startMs(millis()), _lastDataMs(_startMs) {}
+
+    int read() {
+        if (_pos == _len && !refill()) return -1;
+        return _buf[_pos++];
+    }
+
+    size_t readBytes(char* buffer, size_t length) {
+        size_t n = 0;
+        while (n < length) {
+            if (_pos == _len && !refill()) break;
+            size_t chunk = _len - _pos;
+            if (chunk > length - n) chunk = length - n;
+            memcpy(buffer + n, _buf + _pos, chunk);
+            _pos += chunk;
+            n += chunk;
+        }
+        return n;
+    }
+
+    StopReason stopReason() const { return _stop; }
+
+private:
+    NetworkClient& _client;
+    unsigned long _stallMs;
+    unsigned long _totalMs;
+    unsigned long _startMs;
+    unsigned long _lastDataMs;
+    StopReason _stop = NONE;
+    uint8_t _buf[128];
+    size_t _pos = 0;
+    size_t _len = 0;
+
+    // Waits for the next chunk; false = end of input (reason in _stop)
+    bool refill() {
+        if (_stop != NONE) return false;
+        for (;;) {
+            unsigned long now = millis();
+            if (now - _startMs >= _totalMs) {
+                _stop = TOO_SLOW;
+                return false;
+            }
+            int n = _client.read(_buf, sizeof(_buf));  // non-blocking
+            if (n > 0) {
+                _pos = 0;
+                _len = (size_t)n;
+                _lastDataMs = millis();
+                return true;
+            }
+            // n < 0: socket error (the client has already stopped itself);
+            // n == 0 and not connected: closed by the peer, all data consumed
+            if (n < 0 || !_client.connected()) {
+                _stop = CLOSED;
+                return false;
+            }
+            if (now - _lastDataMs >= _stallMs) {
+                _stop = STALLED;
+                return false;
+            }
+            delay(2);
+        }
+    }
+};
+
 // Parse filter for the forecast.json reply: every key path read by
 // extractCurrentWeather(), extractForecastWeather() and the "error" check.
 // Keep it in step with those functions - a field missing here reads as 0/null.
@@ -191,11 +271,15 @@ void WeatherPoller::pollAndUpdate(bool wifiConnected) {
     }
     
     // Attempt to poll weather data (0 is kept to mean "never attempted")
+    if (_lastPollTime.load() == 0) {
+        _logger.debug("First weather poll attempt after boot");
+    }
     unsigned long pollStart = millis();
     _lastPollTime = (pollStart == 0) ? 1 : pollStart;
 
     if (pollWeatherData()) {
         _lastSuccessTime = millis();
+        _lastLoggedError[0] = '\0';   // the next failure is logged at once
         updateWindSafetyStatus(true); // Update wind safety after successful poll
         _lastWindEvalMs = millis();   // the periodic check need not repeat it now
         _logger.info("Weather data updated successfully (free heap: " + String(ESP.getFreeHeap()) + ")");
@@ -221,12 +305,10 @@ bool WeatherPoller::shouldPollWeather() {
     unsigned long currentTime = millis();
 
     // Very first attempt - wait 5 seconds after boot for the system to settle
+    // (the WiFi/config checks in pollAndUpdate() keep this firing until a
+    // real attempt is made, so the fetch starts as soon as they pass)
     if (lastPoll == 0) {
-        if (currentTime < FIRST_POLL_DELAY_MS) {
-            return false;
-        }
-        _logger.debug("First weather poll attempt after boot");
-        return true;
+        return currentTime >= FIRST_POLL_DELAY_MS;
     }
 
     unsigned long timeSinceLastPoll = currentTime - lastPoll;
@@ -265,7 +347,7 @@ bool WeatherPoller::pollWeatherData() {
 
     HTTPClient http;
     http.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-    http.setTimeout(HTTP_READ_TIMEOUT_MS);
+    http.setTimeout(HTTP_READ_TIMEOUT_MS);  // bounds the wait for the response headers
     // HTTP/1.0 replies are never chunked, so the JSON parser can read the body
     // straight from the socket
     http.useHTTP10(true);
@@ -286,11 +368,11 @@ bool WeatherPoller::pollWeatherData() {
         buildResponseFilter(filter);
         JsonDocument doc(&jsonAlloc);
 
-        // A read stall ends the parse (IncompleteInput) after HTTP_READ_TIMEOUT_MS
-        // without data. HTTPClient sets the same value on connect; set it here
-        // so the bound does not depend on that.
-        Stream& body = http.getStream();
-        body.setTimeout(HTTP_READ_TIMEOUT_MS);
+        // The body is read through ReplyBodyReader, which ends the input at
+        // once when the peer has closed, after WEATHER_REPLY_STALL_MS without
+        // data, or when the body takes over WEATHER_REPLY_TOTAL_MS. A complete
+        // reply parses fine: the parser stops at the end of the JSON document.
+        ReplyBodyReader body(http.getStream(), WEATHER_REPLY_STALL_MS, WEATHER_REPLY_TOTAL_MS);
 
         uint32_t heapBefore = ESP.getFreeHeap();
         DeserializationError error = deserializeJson(doc, body, DeserializationOption::Filter(filter));
@@ -308,12 +390,22 @@ bool WeatherPoller::pollWeatherData() {
 
         if (error) {
             char errBuf[128];
-            if (error == DeserializationError::IncompleteInput) {
-                snprintf(errBuf, sizeof(errBuf), "Reply cut off (connection dropped or no data for %lus)",
-                         HTTP_READ_TIMEOUT_MS / 1000);
-            } else if (error == DeserializationError::EmptyInput) {
-                snprintf(errBuf, sizeof(errBuf), "Empty response from API (connection dropped or no data for %lus)",
-                         HTTP_READ_TIMEOUT_MS / 1000);
+            if (error == DeserializationError::IncompleteInput ||
+                error == DeserializationError::EmptyInput) {
+                // The input ended early - say why the reader stopped
+                switch (body.stopReason()) {
+                    case ReplyBodyReader::STALLED:
+                        snprintf(errBuf, sizeof(errBuf), "Reply stalled (no data for %lu s)",
+                                 WEATHER_REPLY_STALL_MS / 1000);
+                        break;
+                    case ReplyBodyReader::TOO_SLOW:
+                        snprintf(errBuf, sizeof(errBuf), "Reply too slow (over %lu s)",
+                                 WEATHER_REPLY_TOTAL_MS / 1000);
+                        break;
+                    default:  // CLOSED (or no reason recorded)
+                        snprintf(errBuf, sizeof(errBuf), "Reply cut off (connection closed early)");
+                        break;
+                }
             } else if (error == DeserializationError::NoMemory) {
                 snprintf(errBuf, sizeof(errBuf), "JSON parse error: reply too large for JSON buffer");
             } else {
@@ -346,22 +438,27 @@ bool WeatherPoller::pollWeatherData() {
         http.end();
         client.stop();
 
+        // The detail lines follow setErrorState()'s once-per-10-min rule
         if (httpResponseCode == 401) {
-            setErrorState("Invalid API key");
-            _logger.error("WeatherAPI authentication failed - check API key");
+            if (setErrorState("Invalid API key")) {
+                _logger.error("WeatherAPI authentication failed - check API key");
+            }
         } else if (httpResponseCode == 403) {
-            setErrorState("API key quota exceeded");
-            _logger.error("WeatherAPI quota exceeded");
+            if (setErrorState("API key quota exceeded")) {
+                _logger.error("WeatherAPI quota exceeded");
+            }
         } else if (httpResponseCode > 0) {
             char errBuf[64];
             snprintf(errBuf, sizeof(errBuf), "HTTP error: %d", httpResponseCode);
-            setErrorState(errBuf);
-            _logger.error("WeatherAPI HTTP error: " + String(httpResponseCode));
+            if (setErrorState(errBuf)) {
+                _logger.error("WeatherAPI HTTP error: " + String(httpResponseCode));
+            }
         } else {
             char errBuf[64];
             snprintf(errBuf, sizeof(errBuf), "Network error: %d", httpResponseCode);
-            setErrorState(errBuf);
-            _logger.error("WeatherAPI network error: " + String(httpResponseCode));
+            if (setErrorState(errBuf)) {
+                _logger.error("WeatherAPI network error: " + String(httpResponseCode));
+            }
         }
     }
 
@@ -934,7 +1031,11 @@ void WeatherPoller::clearWeatherData() {
     }
 }
 
-void WeatherPoller::setErrorState(const char* error) {
+// Stores the error for the web UI every time, but logs it only when it differs
+// from the last error logged or WEATHER_ERROR_REPEAT_LOG_MS has passed since.
+// Called only from the weather task (pollAndUpdate / pollWeatherData), so the
+// log bookkeeping needs no lock. Returns true if the error was logged.
+bool WeatherPoller::setErrorState(const char* error) {
     if (_weatherDataMutex != NULL && xSemaphoreTake(_weatherDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         safeCopy(_weatherData.errorMessage, error, sizeof(_weatherData.errorMessage));
         // Keep previous data valid on transient failures so wind safety
@@ -945,7 +1046,15 @@ void WeatherPoller::setErrorState(const char* error) {
         }
         xSemaphoreGive(_weatherDataMutex);
     }
+
+    unsigned long now = millis();
+    if (strcmp(_lastLoggedError, error) == 0 && now - _lastErrorLogMs < WEATHER_ERROR_REPEAT_LOG_MS) {
+        return false;
+    }
+    safeCopy(_lastLoggedError, error, sizeof(_lastLoggedError));
+    _lastErrorLogMs = now;
     _logger.error("Weather polling error: " + String(error));
+    return true;
 }
 
 // =============================================================================

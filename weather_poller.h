@@ -160,8 +160,11 @@ private:
     static constexpr unsigned long RETRY_INTERVAL_MS = 60000;       // 60 seconds on error
     static constexpr unsigned long FIRST_POLL_DELAY_MS = 5000;      // first attempt waits for the system to settle
     static constexpr unsigned long HTTP_CONNECT_TIMEOUT_MS = 15000; // 15s for the TCP connect
-    static constexpr unsigned long HTTP_READ_TIMEOUT_MS = 30000;    // 30s max without data (fits HTTPClient's uint16_t)
+    static constexpr unsigned long HTTP_READ_TIMEOUT_MS = 10000;    // max gap while waiting for the response headers (fits HTTPClient's uint16_t)
+    static constexpr unsigned long WEATHER_REPLY_STALL_MS = 5000;   // reply body: give up after this long without data
+    static constexpr unsigned long WEATHER_REPLY_TOTAL_MS = 15000;  // reply body: give up when the whole body takes longer
     static constexpr size_t JSON_HEAP_LIMIT = 32768;                // cap on the filtered reply's heap (~10-15 KB expected)
+    static constexpr unsigned long WEATHER_ERROR_REPEAT_LOG_MS = 10UL * 60UL * 1000UL;  // re-log an unchanged error this often
 
     // Wind data age limits (see evaluateWindSafety)
     static constexpr unsigned long WIND_DATA_STALE_MS = 15UL * 60UL * 1000UL;        // three missed 5-min polls
@@ -181,6 +184,10 @@ private:
     unsigned long _lastStaleLogMs = 0;
     int _loggedWindDataState = WIND_DATA_OFF;       // last state reported in the log
     bool _noDataLogged = false;                     // "no valid weather data" logged once
+
+    // Error log de-duplication (weather task only - see setErrorState)
+    char _lastLoggedError[128] = "";                // "" = nothing logged since the last success
+    unsigned long _lastErrorLogMs = 0;
 
     // Thread synchronization
     SemaphoreHandle_t _weatherDataMutex = NULL;
@@ -206,7 +213,7 @@ private:
     bool extractCurrentWeather(JsonDocument& doc);
     bool extractForecastWeather(JsonDocument& doc);
     void clearWeatherData();
-    void setErrorState(const char* error);
+    bool setErrorState(const char* error);  // true if the error was logged
     
     // Wind safety helpers
     void updateWindSafetyStatus(bool afterPoll);
