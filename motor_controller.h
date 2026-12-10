@@ -220,7 +220,11 @@ public:
     // Extended elevation state
     std::atomic<bool> _extendedElEnabled = false;
     bool isExtendedElEnabled() const { return _extendedElEnabled.load(); }
-    void setExtendedElEnabled(bool enabled);
+    // Returns "" when applied, otherwise the reason it was refused (turning off only)
+    String setExtendedElEnabled(bool enabled);
+    // Turning it off is refused while the dish is more than this below 0. A dish
+    // resting at 0 can read slightly negative; the EL bounds fault only trips below -10°.
+    static constexpr float EXTENDED_EL_OFF_MARGIN_DEG = 2.0f;
 
     // Flip mode: re-expresses the extended-elevation [-90, +90] range as user-facing
     // [0, 180] where 0=zenith (internal +90), 90=horizon (internal 0), 180=flipped over

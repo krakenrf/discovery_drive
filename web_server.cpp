@@ -385,7 +385,12 @@ void WebServerManager::setupMotorControlRoutes() {
         server->send(200, "text/plain", "Extended elevation ON");
     });
     server->on("/extendedElOff", HTTP_GET, [this]() {
-        msc.setExtendedElEnabled(false);
+        // Refused (409, reason) while it could latch the EL bounds fault
+        String r = msc.setExtendedElEnabled(false);
+        if (r.length() > 0) {
+            server->send(409, "text/plain", r);
+            return;
+        }
         server->send(200, "text/plain", "Extended elevation OFF");
     });
 

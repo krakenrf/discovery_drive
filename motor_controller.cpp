@@ -1379,15 +1379,84 @@ void MotorSensorController::setSafeMode(bool enabled) {
     _logger.info("Safe mode " + String(enabled ? "ON" : "OFF"));
 }
 
-void MotorSensorController::setExtendedElEnabled(bool enabled) {
-    _extendedElEnabled = enabled;
-    _preferences.putBool("extendedEl", enabled);
-    _logger.info("Extended elevation " + String(enabled ? "enabled (-90 to 90)" : "disabled (0 to 90)"));
+// Turning on is always applied. Turning off is refused while it could latch the
+// EL bounds fault (forbidden range then starts at -10° instead of -110°): EL
+// position unknown, an over-power backoff running (a downward backoff could carry
+// the dish past -10°, and raising its setpoint would push back toward the jam),
+// or the dish more than EXTENDED_EL_OFF_MARGIN_DEG below 0. Returns "" when
+// applied, otherwise the reason (also logged as a WARN). Texts use ASCII "deg":
+// the web reply is text/plain without a charset.
+String MotorSensorController::setExtendedElEnabled(bool enabled) {
+    if (enabled) {
+        _extendedElEnabled = true;
+        _preferences.putBool("extendedEl", true);
+        _logger.info("Extended elevation enabled (-90 to 90)");
+        return String();
+    }
+
+    static const char* BACKOFF_REASON =
+        "Negative Elevation not turned off: over-power backoff in progress - try again in a few seconds.";
+    String reason;
+    float e = NAN;
+    if (elSensorReady.load()) e = getCorrectedAngleEl();
+    if (!isfinite(e)) {
+        reason = "Negative Elevation not turned off: the elevation is not known yet (sensor not ready).";
+    } else if (_overPowerBackoff.load()) {
+        reason = BACKOFF_REASON;
+    } else {
+        if (e > 180.0f) e -= 360.0f;
+        if (e < -EXTENDED_EL_OFF_MARGIN_DEG) {
+            if (_flipModeEnabled.load()) {
+                reason = "Negative Elevation not turned off: the dish is at " + String(internalToFlip(e), 1) +
+                         " deg (flip scale). Move it to 90 deg or below first.";
+            } else {
+                reason = "Negative Elevation not turned off: the dish is at " + String(e, 1) +
+                         " deg. Move it to 0 deg or above first.";
+            }
+        }
+    }
+    if (reason.length() == 0 &&
+        (_setPointMutex == NULL || xSemaphoreTake(_setPointMutex, pdMS_TO_TICKS(100)) != pdTRUE)) {
+        reason = "Negative Elevation not turned off: setpoint state busy - try again.";
+    }
+    if (reason.length() > 0) {
+        _logger.warn(reason);
+        return reason;
+    }
+
+    // Under the setpoint mutex: no setpoint writer can interleave between the
+    // range change and raising a negative setpoint. No flash write or logging here.
+    // The backoff flag is checked again after the store: a backoff that started
+    // since the check above reads the range after setting its flag, so either it
+    // sees the new range or this sees its flag (both seq_cst).
+    bool raised = false;
+    bool backoffStarted = false;
+    _extendedElEnabled = false;
+    if (_overPowerBackoff.load()) {
+        _extendedElEnabled = true;
+        backoffStarted = true;
+    } else if (_setpoint_el < 0.0f) {
+        _setpoint_el = 0.0f;
+        _setPointElUpdated = true;
+        raised = true;
+    }
+    xSemaphoreGive(_setPointMutex);
+
+    if (backoffStarted) {
+        reason = BACKOFF_REASON;
+        _logger.warn(reason);
+        return reason;
+    }
+
+    _preferences.putBool("extendedEl", false);
+    _logger.info("Extended elevation disabled (0 to 90)");
+    if (raised) _logger.info("EL setpoint raised to 0 deg (Negative Elevation off)");
 
     // Flip mode is meaningless without the [-90, +90] range, so cascade-disable.
-    if (!enabled && _flipModeEnabled.load()) {
+    if (_flipModeEnabled.load()) {
         setFlipModeEnabled(false);
     }
+    return String();
 }
 
 void MotorSensorController::setFlipModeEnabled(bool enabled) {
