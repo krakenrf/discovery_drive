@@ -679,8 +679,8 @@
 <input type='submit' value='Set Credentials'>
 </form>
 <button type="button" onclick="confirmRestartESP32()" class="danger-btn">Restart ESP32</button>
-<button type="button" onclick="confirmResetNeedsUnwind()" class="danger-btn">Reset Needs Unwind</button>
-<button type="button" onclick="confirmResetEEPROM()" class="danger-btn">Reset EEPROM</button>
+<button type="button" onclick="confirmResetNeedsUnwind()" class="danger-btn" title="Set the cable-wrap counter to zero and restart. Only use this when the cables really are unwound - otherwise the rotator can over-rotate and tangle them.">Reset Needs Unwind</button>
+<button type="button" onclick="confirmResetEEPROM()" class="danger-btn" title="Erase all saved settings (including WiFi and login) and restart. The elevation tare and the cable-wrap counter are kept.">Reset EEPROM</button>
 </div>
 <div class="section-box">
 <h2>Firmware & Web Assets Update</h2>

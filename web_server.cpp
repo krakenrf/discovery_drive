@@ -166,8 +166,39 @@ void WebServerManager::setupSystemControlRoutes() {
     server->on("/resetEEPROM", HTTP_POST, [this]() {
         String htmlResponse = createRestartResponse("Restarting", "Restarting...");
         server->send(200, "text/html", htmlResponse);
-        preferences.clear();
+
+        // Erase everything except the elevation tare ("el_cal") and the cable-wrap
+        // counter ("needs_unwind"). The hard stop goes on first, so no motor moves
+        // until the restart: needs_unwind cannot change, and the control task has
+        // nothing to persist, while the namespace is cleared and written back.
+        msc.setHardStop(true, "Reset EEPROM");
+
+        // el_cal from NVS: setElStartAngle() writes memory and NVS together, and
+        // getElStartAngle() returns 0 on a mutex timeout. A unit that never had
+        // el_cal keeps none (EL start angle from the first valid reading at boot).
+        bool hadElCal = preferences.isKey("el_cal");
+        float elCal = preferences.getFloat("el_cal", 0.0f);
+        bool hadUnwind = preferences.isKey("needs_unwind");
+
+        // Write back straight after the clear (no delay in between)
+        bool cleared = preferences.clear();
+        // Live counter: NVS is only updated on change by the control task, and not in cal mode
+        int unwind = msc.needs_unwind.load();
+        bool keepUnwind = hadUnwind || unwind != 0;   // a missing key reads as 0
+        bool elCalOk = !hadElCal || preferences.putFloat("el_cal", elCal) != 0;
+        bool unwindOk = !keepUnwind || preferences.putInt("needs_unwind", unwind) != 0;
         preferences.end();
+
+        if (!cleared) _logger.error("Reset EEPROM: clearing the saved settings failed");
+        if (!elCalOk) _logger.error("Reset EEPROM: writing back el_cal (" + String(elCal, 2) + ") failed");
+        if (!unwindOk) _logger.error("Reset EEPROM: writing back needs_unwind (" + String(unwind) + ") failed");
+        String kept;
+        if (hadElCal) kept = "el_cal = " + String(elCal, 2);
+        else kept = "el_cal not set";
+        if (keepUnwind) kept += ", needs_unwind = " + String(unwind);
+        else kept += ", needs_unwind not set (0)";
+        _logger.info("Reset EEPROM: all saved settings erased except the elevation tare and cable-wrap counter (" +
+                     kept + ") - restarting");
         delay(1000);
         ESP.restart();
     });
