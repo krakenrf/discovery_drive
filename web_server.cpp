@@ -138,7 +138,10 @@ void WebServerManager::setupSystemControlRoutes() {
     server->on("/resetNeedsUnwind", HTTP_POST, [this]() {
         String htmlResponse = createRestartResponse("Restarting", "Restarting...");
         server->send(200, "text/html", htmlResponse);
-        preferences.putInt("needs_unwind", 0);
+        // Next boot: count 0 (old key, the fallback without "az_wrap"), side from the first reading
+        bool removed = !preferences.isKey("az_wrap") || preferences.remove("az_wrap");
+        bool zeroed = preferences.putInt("needs_unwind", 0) != 0;
+        if (!removed || !zeroed) _logger.error("Reset Needs Unwind: clearing the saved cable-wrap count failed");
         delay(1000);
         ESP.restart();
     });
@@ -168,8 +171,9 @@ void WebServerManager::setupSystemControlRoutes() {
         server->send(200, "text/html", htmlResponse);
 
         // Erase everything except the elevation tare ("el_cal") and the cable-wrap
-        // counter ("needs_unwind"). The hard stop goes on first, so no motor moves
-        // until the restart: needs_unwind cannot change, and the control task has
+        // state ("az_wrap", count + side; "needs_unwind", count only, while the side
+        // is not known yet). The hard stop goes on first, so no motor moves until
+        // the restart: the cable-wrap state cannot change, and the control task has
         // nothing to persist, while the namespace is cleared and written back.
         msc.setHardStop(true, "Reset EEPROM");
 
@@ -178,24 +182,32 @@ void WebServerManager::setupSystemControlRoutes() {
         // el_cal keeps none (EL start angle from the first valid reading at boot).
         bool hadElCal = preferences.isKey("el_cal");
         float elCal = preferences.getFloat("el_cal", 0.0f);
-        bool hadUnwind = preferences.isKey("needs_unwind");
+        bool hadUnwind = preferences.isKey("needs_unwind") || preferences.isKey("az_wrap");
 
         // Write back straight after the clear (no delay in between)
         bool cleared = preferences.clear();
-        // Live counter: NVS is only updated on change by the control task, and not in cal mode
-        int unwind = msc.needs_unwind.load();
-        bool keepUnwind = hadUnwind || unwind != 0;   // a missing key reads as 0
+        // Live state: NVS is only updated by the control task (on change, away from
+        // the 0/180 boundaries, and not in cal mode)
+        int wrap = msc.getAzWrapPacked();
+        int unwind = 0;
+        int side = 0;
+        bool sideKnown = MotorSensorController::decodeAzWrap(wrap, unwind, side);
+        if (!sideKnown) unwind = msc.needs_unwind.load();
+        bool keepUnwind = sideKnown || hadUnwind || unwind != 0;   // a missing key reads as 0
         bool elCalOk = !hadElCal || preferences.putFloat("el_cal", elCal) != 0;
-        bool unwindOk = !keepUnwind || preferences.putInt("needs_unwind", unwind) != 0;
+        bool unwindOk = true;
+        if (sideKnown) unwindOk = preferences.putInt("az_wrap", wrap) != 0;
+        else if (keepUnwind) unwindOk = preferences.putInt("needs_unwind", unwind) != 0;
         preferences.end();
 
         if (!cleared) _logger.error("Reset EEPROM: clearing the saved settings failed");
         if (!elCalOk) _logger.error("Reset EEPROM: writing back el_cal (" + String(elCal, 2) + ") failed");
-        if (!unwindOk) _logger.error("Reset EEPROM: writing back needs_unwind (" + String(unwind) + ") failed");
+        if (!unwindOk) _logger.error("Reset EEPROM: writing back the cable-wrap count (" + String(unwind) + ") failed");
         String kept;
         if (hadElCal) kept = "el_cal = " + String(elCal, 2);
         else kept = "el_cal not set";
-        if (keepUnwind) kept += ", needs_unwind = " + String(unwind);
+        if (sideKnown) kept += ", needs_unwind = " + String(unwind) + ", side " + String(side ? "high" : "low");
+        else if (keepUnwind) kept += ", needs_unwind = " + String(unwind) + " (side not known yet)";
         else kept += ", needs_unwind not set (0)";
         _logger.info("Reset EEPROM: all saved settings erased except the elevation tare and cable-wrap counter (" +
                      kept + ") - restarting");

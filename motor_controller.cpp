@@ -150,7 +150,29 @@ void MotorSensorController::begin() {
     }
     _az_startAngle = 10; // Avoid 0 to prevent backlash switching between 0 and 359
     setCorrectedAngleAz(correctAngle(getAdjustedAzStartAngle(), degAngleAz));
-    needs_unwind = _preferences.getInt("needs_unwind", 0);
+
+    // Cable wrap: count and side of 180°, saved together under "az_wrap". The
+    // first tracking call compares the dish with the restored side (see
+    // calcIfNeedsUnwind()). Without a valid "az_wrap" the count comes from the
+    // old "needs_unwind" key and the side from the first AZ reading.
+    bool hadAzWrap = _preferences.isKey("az_wrap");
+    int savedAzWrap = hadAzWrap ? _preferences.getInt("az_wrap", AZ_WRAP_UNKNOWN) : AZ_WRAP_UNKNOWN;
+    int wrapCount = 0;
+    int wrapSide = 0;
+    if (decodeAzWrap(savedAzWrap, wrapCount, wrapSide)) {
+        _azSide = wrapSide;
+        _azWrapSaved = savedAzWrap;
+        _azWrapLive = savedAzWrap;
+        _logger.info("Cable wrap: restored count " + String(wrapCount) + ", side " +
+                     String(wrapSide ? "high (> 180°)" : "low (<= 180°)"));
+    } else {
+        if (hadAzWrap) _logger.warn("Cable wrap: saved value " + String(savedAzWrap) + " is not valid - ignored");
+        wrapCount = _preferences.getInt("needs_unwind", 0);
+        _logger.info("Cable wrap: count " + String(wrapCount) +
+                     ", side of 180° not saved - taken from the first AZ reading");
+    }
+    needs_unwind = wrapCount;
+    _azWrapSavedCount = wrapCount;
 
     // Initialize elevation positioning — run EMA filter multiple times to settle
     float degAngleEl = 0;
@@ -234,7 +256,7 @@ void MotorSensorController::runControlLoop() {
     setCorrectedAngleAz(correctAngle(getAdjustedAzStartAngle(), degAngleAz));
 
     // Skip unwind tracking until AZ has a real reading: a placeholder angle could
-    // register a false 180° crossing and corrupt the persisted needs_unwind
+    // register a false 180° crossing and corrupt the saved cable-wrap count
     if (!calMode && azSensorReady.load()) {
         calcIfNeedsUnwind(getCorrectedAngleAz());
     }
@@ -268,7 +290,7 @@ void MotorSensorController::runControlLoop() {
     // HARD STOP: motors off and their motion state held reset; setpoint update
     // flags are kept for after the release. Everything above (wind stow/tracking
     // status, sensor reads, unwind tracking, bus recovery, deferred sensor init)
-    // and the needs_unwind persistence in handleOscillationDetection() keep
+    // and the cable-wrap saving in handleOscillationDetection() keep
     // running; the errors stay current for the status display and safety task.
     if (hardStop.load()) {
         setPWM(_pwm_pin_az, 255);
@@ -285,12 +307,14 @@ void MotorSensorController::runControlLoop() {
     }
 
     // During force stop, keep motors halted and preserve update flags for when it expires
+    // (the cable-wrap state is still saved: the dish can coast)
     unsigned long stopUntil = _forceStopUntil.load();
     if (stopUntil > 0 && millis() < stopUntil) {
         analogWrite(_pwm_pin_az, 255);
         analogWrite(_pwm_pin_el, 255);
         _driveDirAz = 0;
         _driveDirEl = 0;
+        handleOscillationDetection();
         return;
     }
 
@@ -2053,25 +2077,38 @@ float MotorSensorController::correctAngle(float startAngle, float inputAngle) {
     return correctedAngle;
 }
 
+// Cable-wrap count: changes when the dish crosses 180° (low -> high +1, high ->
+// low -1), not at 0/360. Tracked as the side of 180° (low = <= 180, high = > 180).
+// On a side change the nearer boundary to the new angle decides which one was
+// crossed: (90, 270] = 180, otherwise 0/360. While running (5 ms ticks) that is
+// always the boundary actually crossed; after a restart it resolves a dish found
+// on the other side of its saved side, if it moved less than ~90° meanwhile.
 void MotorSensorController::calcIfNeedsUnwind(float correctedAngle_az) {
-    // Determine current quadrant (1: 0-90, 2: 91-180, 3: 181-270, 4: 271-359)
-    _quadrantNumber_az = (correctedAngle_az <= 90) ? 1 :
-                        (correctedAngle_az <= 180) ? 2 :
-                        (correctedAngle_az <= 270) ? 3 : 4;
-    
-    // Check for quadrant transitions
-    if (_quadrantNumber_az != _previousquadrantNumber_az) {
-        if (!calMode) {
-            // Handle unwinding logic at 180-degree crossings
-            // Use fetch_sub/fetch_add for explicit atomic read-modify-write
-            if (_quadrantNumber_az == 2 && _previousquadrantNumber_az == 3) {
-                needs_unwind.fetch_sub(1, std::memory_order_relaxed);
-            } else if (_quadrantNumber_az == 3 && _previousquadrantNumber_az == 2) {
-                needs_unwind.fetch_add(1, std::memory_order_relaxed);
-            }
+    if (!isfinite(correctedAngle_az)) return;
+    int8_t side = (correctedAngle_az <= 180.0f) ? 0 : 1;
+    bool firstAfterBoot = _azWrapFirstTrack;
+    _azWrapFirstTrack = false;
+    if (side == _azSide) return;
+
+    int count = needs_unwind.load(std::memory_order_relaxed);
+    if (_azSide < 0) {
+        // Side not saved: adopt the first reading without counting
+        _logger.info("Cable wrap: side " + String(side ? "high (> 180°)" : "low (<= 180°)") +
+                     " taken from the first AZ reading, count " + String(count));
+    } else if (!calMode && correctedAngle_az > 90.0f && correctedAngle_az <= 270.0f) {
+        // Crossed 180°. Use fetch_sub/fetch_add for explicit atomic read-modify-write
+        if (side == 1) {
+            count = needs_unwind.fetch_add(1, std::memory_order_relaxed) + 1;
+        } else {
+            count = needs_unwind.fetch_sub(1, std::memory_order_relaxed) - 1;
         }
-        _previousquadrantNumber_az = _quadrantNumber_az;
+        if (firstAfterBoot) {
+            _logger.warn("Cable wrap: dish found across 180° from its saved side - count now " + String(count));
+        }
     }
+    _azSide = side;
+    // After needs_unwind: readers that need a consistent count + side use this
+    _azWrapLive = encodeAzWrap(count, side);
 }
 
 // =============================================================================
@@ -3570,14 +3607,46 @@ void MotorSensorController::handleCalibrationMode() {
 // =============================================================================
 
 void MotorSensorController::handleOscillationDetection() {
-    // Load the atomic value ONCE and use it consistently throughout
-    int current_unwind = needs_unwind.load(std::memory_order_relaxed);
-    
-    // Update needs_unwind in preferences when changed (outside calibration mode)
-    if (current_unwind != _prev_needs_unwind && !calMode) {
-        _preferences.putInt("needs_unwind", current_unwind);
-        _prev_needs_unwind = current_unwind;
+    // Save the cable-wrap state (count + side, "az_wrap") when it changed, outside
+    // calibration mode. Once something is saved, only while the dish is at least
+    // AZ_WRAP_SAVE_MARGIN_DEG past both boundaries: jitter at 180° (or 0/360) must
+    // not write flash on every toggle, and a save left one boundary behind is
+    // resolved at boot (the dish is then found on the other side of the saved side
+    // and calcIfNeedsUnwind() counts the nearer boundary).
+    bool countSaved = false;
+    int live = _azWrapLive.load();
+    unsigned long nowMs = millis();
+    if (live != AZ_WRAP_UNKNOWN && live != _azWrapSaved && !calMode &&
+        !(_azWrapSaveFailed && nowMs - _azWrapSaveFailMs < AZ_WRAP_SAVE_RETRY_MS)) {
+        float a = getCorrectedAngleAz();
+        bool pastBoundary = isfinite(a) &&
+            ((a >= AZ_WRAP_SAVE_MARGIN_DEG && a <= 180.0f - AZ_WRAP_SAVE_MARGIN_DEG) ||
+             (a >= 180.0f + AZ_WRAP_SAVE_MARGIN_DEG && a <= 360.0f - AZ_WRAP_SAVE_MARGIN_DEG));
+        int count = 0;
+        int side = 0;
+        decodeAzWrap(live, count, side);
+        if (_azWrapSaved == AZ_WRAP_UNKNOWN || pastBoundary) {
+            if (_preferences.putInt("az_wrap", live) == 0) {
+                _azWrapSaveFailed = true;
+                _azWrapSaveFailMs = nowMs;
+                _logger.error("Cable wrap: saving count " + String(count) + ", side " + String(side ? "high" : "low") +
+                              " failed - retrying in " + String(AZ_WRAP_SAVE_RETRY_MS / 1000) + " s");
+            } else {
+                _azWrapSaveFailed = false;
+                _azWrapSaved = live;
+                if (count != _azWrapSavedCount) {
+                    _azWrapSavedCount = count;
+                    countSaved = true;
+                } else {
+                    // Side only (passed 0/360, or the side taken from the first reading)
+                    _logger.debug("Cable wrap: saved side " + String(side ? "high" : "low") + ", count " + String(count));
+                }
+            }
+        }
+    }
 
+    // Oscillation detection: on every saved count change
+    if (countSaved) {
         _logger.warn("THIS SHOULD NOT BE RUNNING CONSTANTLY OR THE EEPROM COULD CORRUPT");
 
         // Start or continue oscillation detection

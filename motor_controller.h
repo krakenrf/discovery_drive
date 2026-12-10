@@ -203,6 +203,28 @@ public:
     std::atomic<bool> singleMotorMode = false;
     std::atomic<int> needs_unwind = 0;
 
+    // Cable wrap: the count (needs_unwind) and the side of 180° the dish is on
+    // (0 = low, corrected AZ <= 180; 1 = high), packed into one int. Saved
+    // together under "az_wrap"; see calcIfNeedsUnwind() and handleOscillationDetection().
+    static constexpr int AZ_WRAP_UNKNOWN = -1;              // side not known yet
+    static constexpr int AZ_WRAP_COUNT_LIMIT = 16;          // encodable count range (+/-); over-spin faults at |count| > 1
+    static constexpr float AZ_WRAP_SAVE_MARGIN_DEG = 3.0f;  // saved only this far past a boundary
+    static constexpr unsigned long AZ_WRAP_SAVE_RETRY_MS = 10000;  // after a failed save
+    static int encodeAzWrap(int count, int side) {
+        if (count < -AZ_WRAP_COUNT_LIMIT) count = -AZ_WRAP_COUNT_LIMIT;
+        if (count > AZ_WRAP_COUNT_LIMIT) count = AZ_WRAP_COUNT_LIMIT;
+        return ((count + AZ_WRAP_COUNT_LIMIT) << 1) | (side ? 1 : 0);
+    }
+    // False (count/side untouched) for anything that is not a valid packed value
+    static bool decodeAzWrap(int packed, int& count, int& side) {
+        if (packed < 0 || packed > (((2 * AZ_WRAP_COUNT_LIMIT) << 1) | 1)) return false;
+        count = (packed >> 1) - AZ_WRAP_COUNT_LIMIT;
+        side = packed & 1;
+        return true;
+    }
+    // Live packed value (any task; AZ_WRAP_UNKNOWN while the side is not known)
+    int getAzWrapPacked() const { return _azWrapLive.load(); }
+
     // Safe mode — blocks external sources (rotctl, serial, stellarium) but not web UI
     std::atomic<bool> safeMode{false};
     bool isSafeMode() const { return safeMode.load(); }
@@ -548,9 +570,16 @@ private:
     // Angle and positioning state
     float _az_startAngle = 0;
     float _el_startAngle = 0;
-    int _prev_needs_unwind = 0;
-    int _quadrantNumber_az = 0;
-    int _previousquadrantNumber_az = 0;
+
+    // Cable-wrap tracking and saving: control task only (begin() before the tasks start),
+    // except _azWrapLive, which other tasks read through getAzWrapPacked()
+    std::atomic<int> _azWrapLive{AZ_WRAP_UNKNOWN};  // packed count + side, updated with needs_unwind
+    int8_t _azSide = -1;                  // 0 = low, 1 = high, -1 = not known yet
+    bool _azWrapFirstTrack = true;        // the next calcIfNeedsUnwind() call is the first after boot
+    int _azWrapSaved = AZ_WRAP_UNKNOWN;   // packed value last saved under "az_wrap" (none yet: AZ_WRAP_UNKNOWN)
+    int _azWrapSavedCount = 0;            // its count (at boot: the restored count)
+    bool _azWrapSaveFailed = false;
+    unsigned long _azWrapSaveFailMs = 0;
 
     // Wind stow state
     char _windStowReason[64] = "";
