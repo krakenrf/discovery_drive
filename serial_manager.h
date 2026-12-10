@@ -59,10 +59,11 @@ private:
     void resetInputBuffer();
 
     // Command processing methods
+    bool processStopCommands();
     bool processPositionQueries();
     bool processPositionCommands();
-    bool processSetPositionCommands();
     bool processCalibrationCommands();
+    bool refuseIfHardStop(const char* what);
     bool processWiFiCommands(const String& input);
     bool processSystemCommands();
 

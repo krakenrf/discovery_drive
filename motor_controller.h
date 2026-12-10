@@ -142,8 +142,8 @@ public:
     WindStowState getWindStowState();
     bool isWindStowActive();
     void performWindStow();
-    // "" when no stow, else "MOVING", "STOWED", "FAILED AZ", "FAILED EL",
-    // "FAILED AZ+EL" or "BLOCKED BY FAULT"
+    // "" when no stow, else "BLOCKED BY HARD STOP" (takes precedence), "MOVING",
+    // "STOWED", "FAILED AZ", "FAILED EL", "FAILED AZ+EL" or "BLOCKED BY FAULT"
     const char* getWindStowStatus() const;
     // Latched faults that make the rotator unsafe to move at all (everything that
     // sets global_fault except the power faults overPowerFault/lowVoltageFault)
@@ -160,6 +160,22 @@ public:
 
     // Motor stop
     void forceStopMs(unsigned long ms);
+    // STOP (any task, never refused): stops both motors at once, sets the setpoints
+    // of the selected axes to their present position (with the side effects of a
+    // manual command) and has the control task drop their smooth-tracking
+    // velocity, PID/ramp state and direction lock. Cancels a calibration jog.
+    // During a wind stow or an over-power backoff it is only a momentary pause.
+    // Does not latch: the next command moves the dish again.
+    void haltMotion(const char* source, bool az = true, bool el = true);
+
+    // HARD STOP: latched block of all motor motion - trackers, manual moves,
+    // park/home, auto-home, wind tracking, wind stow, cal jogs, PLAY_ODE.
+    // External position commands are refused while it is on. Not persisted.
+    std::atomic<bool> hardStop{false};
+    bool isHardStop() const { return hardStop.load(); }
+    void setHardStop(bool on, const char* source);
+    // Log a command refused by the hard stop (at most once per HARD_STOP_REFUSE_LOG_MS)
+    void noteHardStopRefusal(const char* what);
 
     // Utility methods
     int convertPercentageToSpeed(float percentage, int minSpeed);
@@ -642,6 +658,19 @@ private:
 
     // Force-stop (brief motor halt before setpoint change)
     std::atomic<unsigned long> _forceStopUntil{0};
+
+    // STOP / HARD STOP
+    static constexpr uint8_t HALT_AZ = 0x01;                          // _haltRequest bits
+    static constexpr uint8_t HALT_EL = 0x02;
+    static constexpr unsigned long HARD_STOP_REFUSE_LOG_MS = 10000;   // refused-command log interval
+    static constexpr unsigned long STOW_HARD_STOP_LOG_MS = 60000;     // "stow blocked by hard stop" reminder
+    std::atomic<uint8_t> _haltRequest{0};               // set by haltMotion() (any task), consumed by the control task
+    std::atomic<unsigned long> _hardStopRefuseLogMs{0}; // 0 = nothing logged yet
+    unsigned long _stowHardStopLogMs = 0;               // safety task only
+    bool _stowHardStopLogged = false;                   // safety task only
+    void holdPresentPosition(bool az, bool el);         // any task: setpoints -> present position + manual-command side effects
+    void resetAxisMotionState(AxisState& axis, KalmanState& kf, float setpoint);  // control task only
+    void cancelCalJog();                                // any task
 
     // Calibration state
     std::atomic<int> _calRunTime{0};

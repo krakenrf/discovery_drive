@@ -36,9 +36,9 @@ void StellariumPoller::begin() {
 // CORE FUNCTIONALITY
 // =============================================================================
 
-void StellariumPoller::runStellariumLoop(bool serialActive, String rotctl_client_ip, bool wifiConnected) {
+void StellariumPoller::runStellariumLoop(bool serialActive, bool rotctlClientActive, bool wifiConnected) {
     // Check if Stellarium polling should be active
-    if (!shouldPollStellarium(serialActive, rotctl_client_ip)) {
+    if (!shouldPollStellarium(serialActive, rotctlClientActive)) {
         setStellariumConnActive(false);
         return;
     }
@@ -57,12 +57,14 @@ void StellariumPoller::runStellariumLoop(bool serialActive, String rotctl_client
     }
 }
 
-bool StellariumPoller::shouldPollStellarium(bool serialActive, String rotctl_client_ip) {
-    // Only poll if Stellarium is enabled and no other connections are active
+bool StellariumPoller::shouldPollStellarium(bool serialActive, bool rotctlClientActive) {
+    // Only poll if Stellarium is enabled, no other connections are active and
+    // position commands are accepted (no safe mode, no hard stop)
     return (getStellariumOn() &&
             !serialActive &&
-            rotctl_client_ip == "NO ROTCTL CONNECTION" &&
-            !_motorSensorCtrl.isSafeMode());
+            !rotctlClientActive &&
+            !_motorSensorCtrl.isSafeMode() &&
+            !_motorSensorCtrl.isHardStop());
 }
 
 bool StellariumPoller::pollStellariumData() {

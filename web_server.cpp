@@ -200,6 +200,8 @@ void WebServerManager::setupSystemControlRoutes() {
 
 void WebServerManager::setupMotorControlRoutes() {
     server->on("/update_variable", HTTP_POST, [this]() {
+        if (refuseIfHardStop("web setpoint change")) return;
+
         if (server->hasArg("new_setpoint_el")) {
             String update_var = server->arg("new_setpoint_el");
             if (update_var.length() != 0) {
@@ -230,6 +232,8 @@ void WebServerManager::setupMotorControlRoutes() {
 
     // In the motor control routes section, update the home function:
     server->on("/submitHome", HTTP_POST, [this]() {
+        if (refuseIfHardStop("web home command")) return;
+
         float homeAz = 0.0;
         float homeEl = msc.getHomeElInternal();
 
@@ -245,20 +249,20 @@ void WebServerManager::setupMotorControlRoutes() {
         server->send(204);
     });
 
+    // STOP: never refused (safe mode, hard stop); does not latch
     server->on("/stopMotors", HTTP_POST, [this]() {
-        msc.forceStopMs(100);
-
-        float az = fmod(msc.getCorrectedAngleAz(), 360.0f);
-        if (az < 0) az += 360.0f;
-        msc.setSetPointAz(az);
-
-        float el = msc.getCorrectedAngleEl();
-        if (el > 180.0f) el -= 360.0f;
-        float minEl = msc.isExtendedElEnabled() ? -90.0f : 0.0f;
-        el = constrain(el, minEl, 90.0f);
-        msc.setSetPointEl(el);
-
+        msc.haltMotion("web");
         server->send(204);
+    });
+
+    // HARD STOP: latched until released here, over serial or by a restart
+    server->on("/hardStopOn", HTTP_POST, [this]() {
+        msc.setHardStop(true, "web");
+        server->send(200, "text/plain", "Hard stop ON");
+    });
+    server->on("/hardStopOff", HTTP_POST, [this]() {
+        msc.setHardStop(false, "web");
+        server->send(200, "text/plain", "Hard stop OFF");
     });
 
     server->on("/calon", HTTP_GET, [this]() {
@@ -282,6 +286,7 @@ void WebServerManager::setupMotorControlRoutes() {
     });
 
     server->on("/moveAz", HTTP_GET, [this]() {
+        if (refuseIfHardStop("web calibration jog")) return;
         if (server->hasArg("value")) {
             if (msc.calMode) {
                 String value = server->arg("value");
@@ -296,6 +301,7 @@ void WebServerManager::setupMotorControlRoutes() {
     });
 
     server->on("/moveEl", HTTP_GET, [this]() {
+        if (refuseIfHardStop("web calibration jog")) return;
         if (server->hasArg("value")) {
             if (msc.calMode) {
                 String value = server->arg("value");
@@ -869,6 +875,7 @@ void WebServerManager::setupAPIRoutes() {
         doc["i2cErrorFlag_el"] = (int)msc.i2cErrorFlag_el.load();
         doc["lowVoltageHold"] = (int)msc.lowVoltageHold.load();
         doc["lowVoltageHoldCount"] = msc.lowVoltageHoldCount.load();
+        doc["hardStop"] = msc.isHardStop();
         doc["i2cErrorCount_az"] = msc.i2cErrorCount_az.load();
         doc["i2cErrorCount_el"] = msc.i2cErrorCount_el.load();
         doc["i2cBusRecoveries"] = msc.i2cBusRecoveries.load();
@@ -1524,6 +1531,15 @@ void WebServerManager::sendOTAResponse(const String& message, bool success) {
 // =============================================================================
 // UTILITY METHODS
 // =============================================================================
+
+// Motion requests are refused while the hard stop is latched: 409 + a short text
+// (shown by script.js). Returns true if the request was answered.
+bool WebServerManager::refuseIfHardStop(const char* what) {
+    if (!msc.isHardStop()) return false;
+    msc.noteHardStopRefusal(what);
+    server->send(409, "text/plain", "HARD STOP is on - release it to move the dish");
+    return true;
+}
 
 // Returns true if string represents a valid float and stores result in outValue
 // Safe for situations where text is accidentally input as a number

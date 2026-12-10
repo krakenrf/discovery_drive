@@ -84,10 +84,10 @@ void SerialManager::processCommand() {
         return;
     }
 
-    // Process different command types
+    // Process different command types (stop commands first: never refused)
+    if (processStopCommands()) return;
     if (processPositionQueries()) return;
     if (processPositionCommands()) return;
-    if (processSetPositionCommands()) return;
     if (processCalibrationCommands()) return;
     if (processWiFiCommands(_inputString)) return;
     if (processSystemCommands()) return;
@@ -136,9 +136,63 @@ bool SerialManager::processPositionQueries() {
     return false;
 }
 
+// Stop commands: accepted in safe mode and while the hard stop is latched.
+// SA SE / SA / SE stop both axes / AZ only / EL only (each also pauses both
+// motors for 100 ms); HARDSTOP ON / HARDSTOP OFF latch / release the hard stop.
+bool SerialManager::processStopCommands() {
+    if (_inputString == "HARDSTOP ON") {
+        updateSerialActivity();
+        _motorSensorCtrl.setHardStop(true, "serial");
+        Serial.println("HARD STOP ON");
+        return true;
+    }
+
+    if (_inputString == "HARDSTOP OFF") {
+        updateSerialActivity();
+        _motorSensorCtrl.setHardStop(false, "serial");
+        Serial.println("HARD STOP OFF");
+        return true;
+    }
+
+    if (_inputString.startsWith("HARDSTOP")) {
+        updateSerialActivity();
+        Serial.println("Usage: HARDSTOP ON | HARDSTOP OFF");
+        return true;
+    }
+
+    if (_inputString.startsWith("SA SE")) {
+        updateSerialActivity();
+        _motorSensorCtrl.haltMotion("serial");
+        return true;
+    }
+
+    if (_inputString.startsWith("SA")) {
+        updateSerialActivity();
+        _motorSensorCtrl.haltMotion("serial", true, false);
+        return true;
+    }
+
+    if (_inputString.startsWith("SE")) {
+        updateSerialActivity();
+        _motorSensorCtrl.haltMotion("serial", false, true);
+        return true;
+    }
+
+    return false;
+}
+
+// Position commands are refused while the hard stop is latched (prints the reason)
+bool SerialManager::refuseIfHardStop(const char* what) {
+    if (!_motorSensorCtrl.isHardStop()) return false;
+    _motorSensorCtrl.noteHardStopRefusal(what);
+    Serial.println("HARD STOP - command blocked");
+    return true;
+}
+
 bool SerialManager::processPositionCommands() {
     if ((_inputString.startsWith("AZ") && _inputString.length() > 2) || (_inputString.startsWith("EL") && _inputString.length() > 2)) {
         updateSerialActivity();
+        if (refuseIfHardStop("serial position command")) return true;
         if (_motorSensorCtrl.isSafeMode()) {
             Serial.println("SAFE MODE - command blocked");
             return true;
@@ -149,6 +203,7 @@ bool SerialManager::processPositionCommands() {
 
     if (_inputString.startsWith("HOME")) {
         updateSerialActivity();
+        if (refuseIfHardStop("serial HOME command")) return true;
         if (_motorSensorCtrl.isSafeMode()) {
             Serial.println("SAFE MODE - command blocked");
             return true;
@@ -161,44 +216,10 @@ bool SerialManager::processPositionCommands() {
     return false;
 }
 
-bool SerialManager::processSetPositionCommands() {
-    if (_inputString.startsWith("SA SE")) {
-        updateSerialActivity();
-        if (_motorSensorCtrl.isSafeMode()) {
-            Serial.println("SAFE MODE - command blocked");
-            return true;
-        }
-        _motorSensorCtrl.setSetPointAz(_motorSensorCtrl.getCorrectedAngleAz());
-        _motorSensorCtrl.setSetPointEl(_motorSensorCtrl.getCorrectedAngleEl());
-        return true;
-    }
-
-    if (_inputString.startsWith("SA")) {
-        updateSerialActivity();
-        if (_motorSensorCtrl.isSafeMode()) {
-            Serial.println("SAFE MODE - command blocked");
-            return true;
-        }
-        _motorSensorCtrl.setSetPointAz(_motorSensorCtrl.getCorrectedAngleAz());
-        return true;
-    }
-
-    if (_inputString.startsWith("SE")) {
-        updateSerialActivity();
-        if (_motorSensorCtrl.isSafeMode()) {
-            Serial.println("SAFE MODE - command blocked");
-            return true;
-        }
-        _motorSensorCtrl.setSetPointEl(_motorSensorCtrl.getCorrectedAngleEl());
-        return true;
-    }
-
-    return false;
-}
-
 bool SerialManager::processCalibrationCommands() {
     if (_inputString.startsWith("MV_EL")) {
         updateSerialActivity();
+        if (refuseIfHardStop("serial calibration jog")) return true;
         if (_motorSensorCtrl.isSafeMode()) {
             Serial.println("SAFE MODE - command blocked");
             return true;
@@ -209,6 +230,7 @@ bool SerialManager::processCalibrationCommands() {
 
     if (_inputString.startsWith("MV_AZ")) {
         updateSerialActivity();
+        if (refuseIfHardStop("serial calibration jog")) return true;
         if (_motorSensorCtrl.isSafeMode()) {
             Serial.println("SAFE MODE - command blocked");
             return true;
@@ -321,7 +343,9 @@ bool SerialManager::processSystemCommands() {
     }
     
     if (_inputString.startsWith("PLAY_ODE")) {
-        _motorSensorCtrl.playOdeToJoy();
+        if (!refuseIfHardStop("PLAY_ODE")) {
+            _motorSensorCtrl.playOdeToJoy();
+        }
         updateSerialActivity();
         return true;
     }
@@ -497,6 +521,7 @@ void SerialManager::printStatusInfo() {
     Serial.println("Hall EL Sensor Hold (I2C, live): " + String(_motorSensorCtrl.i2cErrorFlag_el ? "TRUE" : "FALSE"));
     Serial.println("Low Voltage Hold: " + String(_motorSensorCtrl.lowVoltageHold ? "TRUE" : "FALSE"));
     Serial.println("Low Voltage Holds: " + String(_motorSensorCtrl.lowVoltageHoldCount.load()));
+    Serial.println("Hard Stop: " + String(_motorSensorCtrl.isHardStop() ? "TRUE" : "FALSE"));
     Serial.println("Hall AZ Sensor I2C Error Count: " + String(_motorSensorCtrl.i2cErrorCount_az.load()));
     Serial.println("Hall EL Sensor I2C Error Count: " + String(_motorSensorCtrl.i2cErrorCount_el.load()));
     Serial.println("I2C Bus Recoveries: " + String(_motorSensorCtrl.i2cBusRecoveries.load()));

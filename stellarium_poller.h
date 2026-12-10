@@ -36,7 +36,7 @@ public:
 
     // Core functionality
     void begin();
-    void runStellariumLoop(bool serialActive, String rotctl_client_ip, bool wifiConnected);
+    void runStellariumLoop(bool serialActive, bool rotctlClientActive, bool wifiConnected);
 
     // Connection status getters and setters
     bool getStellariumConnActive();
@@ -62,7 +62,7 @@ private:
     bool _parseWarned = false;
 
     // Core functionality helpers
-    bool shouldPollStellarium(bool serialActive, String rotctl_client_ip);
+    bool shouldPollStellarium(bool serialActive, bool rotctlClientActive);
     bool pollStellariumData();
     bool processApiResponse(const String& payload);
 

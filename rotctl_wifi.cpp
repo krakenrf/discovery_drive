@@ -33,33 +33,25 @@ void RotctlWifi::begin() {
 void RotctlWifi::rotctlWifiLoop(bool serialActive, bool stellariumOn) {
     // If stellarium polling is on, or serial is active, disconnect rotctl client
     if (stellariumOn || serialActive) {
-        if (_rotator_client && _rotator_client.connected()) {
+        if (_clientAttached.load()) {
             disconnectClient();
         }
         return;
     }
-    
+
     // Handle rotator control for GPredict and Look4Sat direct control
     handleClientConnection();
     handleClientCommands();
 
-    // Check for disconnected clients with grace period for mesh handoff.
-    // During WiFi mesh handoff, connected() returns false momentarily.
-    // Without the grace period, we'd destroy a connection that TCP would
-    // have kept alive through retransmission.
-    if (_rotator_client && !_rotator_client.connected()) {
-        if (_disconnectDetectedMs == 0) {
-            _disconnectDetectedMs = millis();
-            _logger.debug("Client connection lost — starting " + String(DISCONNECT_GRACE_MS / 1000) + "s grace period");
-        } else if (millis() - _disconnectDetectedMs > DISCONNECT_GRACE_MS) {
-            _logger.info("Client disconnected after grace period");
-            disconnectClient();
-            _disconnectDetectedMs = 0;
-        }
-    } else if (_disconnectDetectedMs != 0) {
-        // Connection recovered during grace period (mesh handoff survived)
-        _logger.info("Client connection recovered after " + String(millis() - _disconnectDetectedMs) + "ms");
-        _disconnectDetectedMs = 0;
+    // Lost client: clean up at once. NetworkClient::connected() is sticky - once
+    // it has returned false (peer closed or reset the connection, or the TCP
+    // keepalive gave up) it never returns true again for that socket, so there
+    // is nothing to wait for. (A WiFi roam/mesh handoff does not make it false:
+    // TCP just retransmits.) Commands the client sent before closing are read
+    // first. The dish finishes the last command it was given.
+    if (_clientAttached.load() && !_rotator_client.connected() && _rotator_client.available() <= 0) {
+        _logger.info("Client disconnected (" + String(_clientIpText) + ")");
+        disconnectClient();
     }
 }
 
@@ -68,26 +60,29 @@ void RotctlWifi::handleClientConnection() {
 
     if (newClient) {
         // A new connection is pending — accept it
-        if (_rotator_client && _rotator_client.connected()) {
-            // Replace existing client (likely stale after mesh handoff)
-            _logger.warn("New client connecting while existing client present — replacing (old: " + _rotctl_client_ip + ")");
+        if (_clientAttached.load()) {
+            // Replace the existing client (only one is served)
+            _logger.warn("New client connecting while existing client present — replacing (old: " + String(_clientIpText) + ")");
             _rotator_client.stop();
         }
         _rotator_client = newClient;
-        _rotctl_client_ip = _rotator_client.remoteIP().toString();
+        IPAddress remote = _rotator_client.remoteIP();
+        safeCopy(_clientIpText, remote.toString().c_str(), sizeof(_clientIpText));
+        _clientAddr = (uint32_t)remote;   // 0 for an IPv6 client
+        _clientAttached = true;
         _rotator_client.setTimeout(60);
         enableTcpKeepalive();
-        _lastClientActivity = millis();
-        _logger.info("Client connected from " + _rotctl_client_ip);
+        _logger.info("Client connected from " + String(_clientIpText));
     }
 }
 
 void RotctlWifi::handleClientCommands() {
-    if (!_rotator_client || !_rotator_client.connected()) {
-        // Don't reset IP here — let the grace period logic in rotctlWifiLoop handle it
+    // Data the client sent is still read after it has closed (connected() false);
+    // rotctlWifiLoop() cleans up once nothing is left
+    if (!_clientAttached.load()) {
         return;
     }
-    
+
     if (_rotator_client.available() <= 0) {
         return;
     }
@@ -101,7 +96,10 @@ void RotctlWifi::handleClientCommands() {
     
     // Handle different rotctl commands
     if (request.startsWith("\\P") || request.startsWith("P") || request.startsWith("\\set_pos") || request.startsWith("set_pos")) {
-        if (_motorSensorCtrl.isSafeMode()) {
+        if (_motorSensorCtrl.isHardStop()) {
+            _motorSensorCtrl.noteHardStopRefusal("rotctl position command");
+            _rotator_client.print("RPRT -1\n");
+        } else if (_motorSensorCtrl.isSafeMode()) {
             _logger.info("SAFE MODE - position command blocked (rotctl WiFi)");
             _rotator_client.print("RPRT -1\n");
         } else {
@@ -110,15 +108,15 @@ void RotctlWifi::handleClientCommands() {
     } else if (request == "p" || request == "\\get_pos") {
         handleGetPositionCommand();
     } else if (request == "S" || request == "\\stop") {
-        if (_motorSensorCtrl.isSafeMode()) {
-            _logger.info("SAFE MODE - stop command blocked (rotctl WiFi)");
-            _rotator_client.print("RPRT -1\n");
-        } else {
-            handleStopCommand();
-            _rotator_client.print("RPRT 0\n");
-        }
+        // A stop is never refused (safe mode, hard stop)
+        handleStopCommand();
+        _rotator_client.print("RPRT 0\n");
     } else if (request.startsWith("R") || request.startsWith("\\reset")) {
-        if (_motorSensorCtrl.isSafeMode()) {
+        if (_motorSensorCtrl.isHardStop()) {
+            // A restart would clear the hard stop and home the dish
+            _motorSensorCtrl.noteHardStopRefusal("rotctl reset command");
+            _rotator_client.print("RPRT -1\n");
+        } else if (_motorSensorCtrl.isSafeMode()) {
             _logger.info("SAFE MODE - reset command blocked (rotctl WiFi)");
             _rotator_client.print("RPRT -1\n");
         } else {
@@ -126,7 +124,10 @@ void RotctlWifi::handleClientCommands() {
             _rotator_client.print("RPRT 0\n");
         }
     } else if (request == "K" || request == "\\park") {
-        if (_motorSensorCtrl.isSafeMode()) {
+        if (_motorSensorCtrl.isHardStop()) {
+            _motorSensorCtrl.noteHardStopRefusal("rotctl park command");
+            _rotator_client.print("RPRT -1\n");
+        } else if (_motorSensorCtrl.isSafeMode()) {
             _logger.info("SAFE MODE - park command blocked (rotctl WiFi)");
             _rotator_client.print("RPRT -1\n");
         } else {
@@ -143,8 +144,6 @@ void RotctlWifi::handleClientCommands() {
         _logger.error("Unexpected message format: " + request);
         _rotator_client.print("RPRT -1\n");         // better than silence
     }
-    
-    _lastClientActivity = millis();
 }
 
 String RotctlWifi::readCommandFromClient() {
@@ -303,8 +302,7 @@ void RotctlWifi::handleGetPositionCommand() {
 }
 
 void RotctlWifi::handleStopCommand() {
-    _motorSensorCtrl.setSetPointAz(_motorSensorCtrl.getCorrectedAngleAz());
-    _motorSensorCtrl.setSetPointEl(_motorSensorCtrl.getCorrectedAngleEl());
+    _motorSensorCtrl.haltMotion("rotctl");
 }
 
 void RotctlWifi::handleResetCommand() {
@@ -370,16 +368,18 @@ void RotctlWifi::enableTcpKeepalive() {
 }
 
 void RotctlWifi::disconnectClient() {
-    _rotctl_client_ip = "NO ROTCTL CONNECTION";
-    _disconnectDetectedMs = 0;
+    _clientAttached = false;   // _clientAddr is left as it is: unused while detached
     _rotator_client.stop();
     _rotator_client = WiFiClient();
 }
 
 String RotctlWifi::getRotctlClientIP() {
-    return _rotctl_client_ip;
-}
-
-bool RotctlWifi::isRotctlConnected() {
-    return _rotator_client.connected();
+    if (!_clientAttached.load()) {
+        return "NO ROTCTL CONNECTION";
+    }
+    uint32_t addr = _clientAddr.load();
+    if (addr == 0) {
+        return "IPv6 client";   // no IPv4 form to show
+    }
+    return IPAddress(addr).toString();
 }

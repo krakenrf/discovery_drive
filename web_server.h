@@ -117,6 +117,8 @@ private:
     String generateUploadJavaScript();
     String generateProgressBarHTML();
     bool parseFloat(const String& str, float& outValue);
+    // Sends 409 and returns true while the hard stop is latched (motion requests)
+    bool refuseIfHardStop(const char* what);
 };
 
 #endif // WEB_SERVER_H

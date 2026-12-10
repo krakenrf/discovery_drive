@@ -24,6 +24,7 @@
 #include <WiFiServer.h>
 #include <WiFiClient.h>
 #include <lwip/sockets.h>
+#include <atomic>
 
 #include "motor_controller.h"
 #include "logger.h"
@@ -31,18 +32,18 @@
 class RotctlWifi {
 public:
     RotctlWifi(Preferences& prefs, MotorSensorController& motorController, Logger& logger);
-    
+
     void begin();
     void rotctlWifiLoop(bool serialActive, bool stellariumOn);
-    
+
+    // Any task: client address text, "NO ROTCTL CONNECTION" when there is none
     String getRotctlClientIP();
-    bool isRotctlConnected();
+    // Any task: a rotctl client is attached (accepted and not yet cleaned up)
+    bool hasClient() const { return _clientAttached.load(); }
     bool isInitialized() { return _rotator_server != nullptr; }
 
 private:
-    static const unsigned long CLIENT_TIMEOUT = 10000;  // 10 seconds timeout
     static const unsigned long READ_TIMEOUT = 1000;     // 1 second read timeout
-    static const unsigned long DISCONNECT_GRACE_MS = 5000;  // 5s grace period for mesh handoff
     static const int DEFAULT_ROTCTL_PORT = 4533;
     
     void handleClientConnection();
@@ -65,10 +66,13 @@ private:
     Preferences& _preferences;
     
     WiFiServer* _rotator_server = nullptr;
-    WiFiClient _rotator_client;
-    String _rotctl_client_ip = "NO ROTCTL CONNECTION";
-    unsigned long _lastClientActivity = 0;
-    unsigned long _disconnectDetectedMs = 0;
+    WiFiClient _rotator_client;                      // ReadWiFi task only
+    // Set on accept, cleared in disconnectClient() (ReadWiFi task); read by the
+    // web and Stellarium tasks. _clientAddr is the IPv4 address of the attached
+    // client (0 for an IPv6 client) and is only meaningful while attached.
+    std::atomic<bool> _clientAttached{false};
+    std::atomic<uint32_t> _clientAddr{0};
+    char _clientIpText[48] = "";                     // ReadWiFi task only (log text)
 };
 
 #endif

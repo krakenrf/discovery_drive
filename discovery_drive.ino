@@ -35,7 +35,7 @@
 #endif
 
 // Firmware version
-const char* FIRMWARE_VERSION = "2.2.0";
+const char* FIRMWARE_VERSION = "2.2.1";
 
 // I2C pins/clock/timeout are defined in MotorSensorController (motor_controller.h)
 const int _SERIAL_BAUD = 19200;
@@ -288,7 +288,7 @@ void PollStellarium(void *pvParameters){
 
   for(;;)
   {
-    stellariumPoller.runStellariumLoop(serialManager.serialActive, rotctlWifi.getRotctlClientIP(), wifiManager.wifiConnected);
+    stellariumPoller.runStellariumLoop(serialManager.serialActive, rotctlWifi.hasClient(), wifiManager.wifiConnected);
     xFrequency = stellariumPoller.getStellariumOn() ? 
             pdMS_TO_TICKS(250) : pdMS_TO_TICKS(1000);
     vTaskDelayUntil(&xLastWakeTime, xFrequency);
@@ -342,7 +342,7 @@ void ReadWiFi(void *pvParameters){
     rotctlWifi.begin();
   }
   rotctlWifi.rotctlWifiLoop(serialManager.serialActive, stellariumPoller.getStellariumOn());
-  xFrequency = rotctlWifi.isRotctlConnected() ?
+  xFrequency = rotctlWifi.hasClient() ?
           pdMS_TO_TICKS(10) : pdMS_TO_TICKS(1000);
   vTaskDelayUntil(&xLastWakeTime, xFrequency);
   // ------------------------------------------------------------------------

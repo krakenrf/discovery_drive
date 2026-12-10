@@ -249,6 +249,31 @@ void MotorSensorController::runControlLoop() {
     float current_setpoint_az = getSetPointAz();
     float current_setpoint_el = getSetPointEl();
 
+    // STOP request from haltMotion() (any task): drop the axis' Kalman velocity,
+    // PID/ramp state and direction lock here, in the task that owns them. It is
+    // consumed before the hard-stop and force-stop returns below, so it is never
+    // lost or delayed by them; haltMotion() has already set the new setpoints
+    // (read above) and its force stop keeps the motors off until then.
+    uint8_t haltReq = _haltRequest.exchange(0);
+    if (haltReq & HALT_AZ) resetAxisMotionState(_az, _kalmanAz, current_setpoint_az);
+    if (haltReq & HALT_EL) resetAxisMotionState(_el, _kalmanEl, current_setpoint_el);
+
+    // HARD STOP: motors off and their motion state held reset; setpoint update
+    // flags are kept for after the release. Everything above (wind stow/tracking
+    // status, sensor reads, unwind tracking, bus recovery, deferred sensor init)
+    // and the needs_unwind persistence in handleOscillationDetection() keep
+    // running; the errors stay current for the status display and safety task.
+    if (hardStop.load()) {
+        setPWM(_pwm_pin_az, 255);
+        setPWM(_pwm_pin_el, 255);
+        resetAxisMotionState(_az, _kalmanAz, current_setpoint_az);
+        resetAxisMotionState(_el, _kalmanEl, current_setpoint_el);
+        angle_shortest_error_az(current_setpoint_az, getCorrectedAngleAz());
+        angle_error_el(current_setpoint_el, getCorrectedAngleEl());
+        handleOscillationDetection();
+        return;
+    }
+
     // During force stop, keep motors halted and preserve update flags for when it expires
     unsigned long stopUntil = _forceStopUntil.load();
     if (stopUntil > 0 && millis() < stopUntil) {
@@ -797,6 +822,7 @@ bool MotorSensorController::isFaultBlockingMotion() const {
 
 const char* MotorSensorController::getWindStowStatus() const {
     if (!_windStowActive.load()) return "";
+    if (hardStop.load()) return "BLOCKED BY HARD STOP";
     if (hasHardFault()) return "BLOCKED BY FAULT";
     bool failedAz = _windStowFailedAz.load();
     bool failedEl = _windStowFailedEl.load();
@@ -842,9 +868,32 @@ void MotorSensorController::serviceWindStowWatchdog() {
         if (newStow) {
             _stowSeenGeneration = generation;
             _stowBlockedLogged = false;
+            _stowHardStopLogged = false;
         }
-        if (!active) return;
+        if (!active) {
+            _stowHardStopLogged = false;
+            return;
+        }
     }
+
+    // The hard stop blocks the stow too. Nothing is evaluated while it is on, so
+    // it can never mark an axis FAILED (the axes are not driven anyway, see
+    // isAxisMotionBlocked()). Warn now and every STOW_HARD_STOP_LOG_MS. The
+    // references are dropped, so after the release each axis still in the stow
+    // gets a fresh progress window from where it stands.
+    if (hardStop.load()) {
+        unsigned long now = millis();
+        if (!_stowHardStopLogged || now - _stowHardStopLogMs >= STOW_HARD_STOP_LOG_MS) {
+            _stowHardStopLogged = true;
+            _stowHardStopLogMs = now;
+            _logger.warn("Wind stow required but HARD STOP is active - dish is not protected");
+        }
+        _stowRefValid[0] = false;
+        _stowRefValid[1] = false;
+        _stowOverPowerStart = 0;
+        return;
+    }
+    _stowHardStopLogged = false;
 
     if (hasHardFault()) {
         if (!_stowBlockedLogged) {
@@ -998,7 +1047,12 @@ bool MotorSensorController::shouldActivateWindTracking() {
         _logger.debug("Wind tracking blocked: Calibration mode active");
         return false;
     }
-    
+
+    if (hardStop.load()) {
+        _logger.debug("Wind tracking blocked: HARD STOP active");
+        return false;
+    }
+
     unsigned long currentTime = millis();
     unsigned long timeSinceManual = currentTime - _lastManualSetpointTime;
     
@@ -1168,7 +1222,9 @@ int MotorSensorController::getAutoHomeTimeout() const {
 
 void MotorSensorController::checkAutoHome() {
     if (!_autoHomeEnabled) return;
-    if (_windStowActive || calMode) return;
+    // Hard stop: no auto-home (releasing it counts as a manual command, which
+    // restarts the idle timeout)
+    if (_windStowActive || calMode || hardStop.load()) return;
 
     unsigned long timeSinceManual = millis() - _lastManualSetpointTime;
 
@@ -1286,6 +1342,12 @@ void MotorSensorController::updateDirectionLock(float setpoint_az, float setpoin
 // =============================================================================
 
 void MotorSensorController::setSetPointAz(float value) {
+    // Refuse external setpoint changes while the hard stop is latched
+    if (hardStop.load()) {
+        noteHardStopRefusal("Azimuth setpoint change");
+        return;
+    }
+
     // Block external setpoint changes during over-power backoff
     if (_overPowerBackoff) {
         _logger.warn("Azimuth setpoint change blocked - over-power backoff in progress");
@@ -1323,6 +1385,12 @@ void MotorSensorController::setSetPointAz(float value) {
 }
 
 void MotorSensorController::setSetPointEl(float value) {
+    // Refuse external setpoint changes while the hard stop is latched
+    if (hardStop.load()) {
+        noteHardStopRefusal("Elevation setpoint change");
+        return;
+    }
+
     // Block external setpoint changes during over-power backoff
     if (_overPowerBackoff) {
         _logger.warn("Elevation setpoint change blocked - over-power backoff in progress");
@@ -2669,12 +2737,16 @@ void MotorSensorController::setMaxPowerFaultTotal(int value) {
 }
 
 bool MotorSensorController::isAxisMotionBlocked(const AxisState& axis, bool ignoreLowVoltageHold) const {
+    // The latched hard stop blocks both axes, wind stow included, so the axes
+    // never count as driven (isAxisDriven(): power checks, stow watchdog).
     // Non-latching motion block: sensor hold, sensor not ready yet, no power
     // monitoring (INA219 unavailable) or low-voltage hold. The last two are not
     // applied during emergency wind stow, where power/voltage limits are bypassed
     // by design. During a stow, an axis whose stow attempt failed (no progress or
     // over the stow power ceiling) is stopped for the rest of that stow.
-    // Calibration-mode jogging is not affected.
+    // Calibration-mode jogging is not affected (the hard stop blocks it
+    // separately, see runControlLoop() and calMoveMotor()).
+    if (hardStop.load()) return true;
     if (axis.i2cErrorFlag->load() || !axis.sensorReady->load()) return true;
     if (!ina219Manager.isSensorAvailable() && !_windStowActive.load()) return true;
     if (!ignoreLowVoltageHold && lowVoltageHold.load() && !_windStowActive.load()) return true;
@@ -2944,6 +3016,11 @@ void MotorSensorController::activateCalMode(bool on) {
 }
 
 void MotorSensorController::calMoveMotor(const char* runTimeStr, const char* axis) {
+    // No jogging while the hard stop is latched (cal mode itself may be entered/left)
+    if (hardStop.load()) {
+        noteHardStopRefusal("calibration jog");
+        return;
+    }
     if (_calMutex != NULL && xSemaphoreTake(_calMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         if (!calMode) {
             xSemaphoreGive(_calMutex);
@@ -3031,6 +3108,14 @@ void MotorSensorController::handleCalibrationMode() {
             return;
         }
 
+        // Hard stop engaged by another task while this tick was under way
+        // (runControlLoop() returns before cal mode while it is on)
+        if (hardStop.load()) {
+            setPWM(_pwm_pin_az, 255);
+            setPWM(_pwm_pin_el, 255);
+            return;
+        }
+
         digitalWrite(directionPin, (calRunTime > 0) ^ invert);
         analogWrite(pwmPin, 0);
 
@@ -3113,6 +3198,137 @@ void MotorSensorController::forceStopMs(unsigned long ms) {
     analogWrite(_pwm_pin_el, 255);
 }
 
+// =============================================================================
+// STOP / HARD STOP
+// =============================================================================
+
+void MotorSensorController::haltMotion(const char* source, bool az, bool el) {
+    if (!az && !el) return;
+
+    // Both motors off at once and for the next 100 ms (also for a single-axis stop)
+    forceStopMs(100);
+    cancelCalJog();
+
+    // During a wind stow (outside calibration mode) or an over-power backoff the
+    // setpoints belong to the stow/backoff, not to us: there a STOP is only the
+    // momentary pause above, after which the stow/backoff carries on.
+    const char* axes = (az && el) ? "" : (az ? " AZ" : " EL");
+    if (_overPowerBackoff.load()) {
+        _logger.info("STOP" + String(axes) + " (" + String(source) + ") - momentary pause only: over-power backoff in progress");
+        return;
+    }
+    if (_windStowActive.load() && !calMode.load()) {
+        _logger.info("STOP" + String(axes) + " (" + String(source) + ") - momentary pause only: wind stow in progress");
+        return;
+    }
+
+    holdPresentPosition(az, el);
+    // After the setpoints, so the control task resets against the new ones (the
+    // force stop above keeps the motors off until it has)
+    _haltRequest.fetch_or((az ? HALT_AZ : 0) | (el ? HALT_EL : 0));
+    _logger.info("STOP" + String(axes) + " (" + String(source) + ")");
+}
+
+void MotorSensorController::setHardStop(bool on, const char* source) {
+    if (on) {
+        // Latch before the halt, so no control tick between the two can drive a motor
+        bool wasOn = hardStop.exchange(true);
+        haltMotion(source);
+        if (!wasOn) {
+            _logger.warn("HARD STOP engaged (" + String(source) + ") - all motion blocked until released");
+        }
+        return;
+    }
+
+    if (!hardStop.load()) return;
+
+    // Outside a stow: hold the present position (and reset the tracking state),
+    // so nothing lurches on release; the next command moves the dish. During a
+    // stow the stow setpoints are left alone and the stow carries on (the stow
+    // watchdog starts fresh progress windows, see serviceWindStowWatchdog()).
+    // Setpoints and the reset request go in before the latch is dropped.
+    if (!(_windStowActive.load() && !calMode.load())) {
+        holdPresentPosition(true, true);
+        _haltRequest.fetch_or(HALT_AZ | HALT_EL);
+    }
+    hardStop = false;
+    _logger.info("HARD STOP released (" + String(source) + ")");
+}
+
+void MotorSensorController::noteHardStopRefusal(const char* what) {
+    // Trackers send several commands per second: log at most once per interval
+    unsigned long now = millis();
+    unsigned long last = _hardStopRefuseLogMs.load();
+    if (last != 0 && now - last < HARD_STOP_REFUSE_LOG_MS) return;
+    if (!_hardStopRefuseLogMs.compare_exchange_strong(last, now == 0 ? 1 : now)) return;
+    _logger.info("HARD STOP - " + String(what) + " refused (further refusals are logged at most every " +
+                 String(HARD_STOP_REFUSE_LOG_MS / 1000) + " s)");
+}
+
+void MotorSensorController::holdPresentPosition(bool az, bool el) {
+    // Present position, normalised like any external setpoint. An axis whose
+    // sensor has never been ready has no trustworthy angle: its setpoint is left
+    // alone (it cannot move anyway). An axis in sensor hold is stopped, so its
+    // last valid angle is used.
+    if (az && azSensorReady.load()) {
+        float a = getCorrectedAngleAz();
+        if (isfinite(a)) {
+            a = fmod(a, 360.0f);
+            if (a < 0) a += 360.0f;
+            setSetPointAzInternal(a);
+        }
+    }
+    if (el && elSensorReady.load()) {
+        float e = getCorrectedAngleEl();
+        if (isfinite(e)) {
+            if (e > 180.0f) e -= 360.0f;
+            float minEl = isExtendedElEnabled() ? -90.0f : 0.0f;
+            e = constrain(e, minEl, 90.0f);
+            setSetPointElInternal(e);
+        }
+    }
+
+    // Same side effects as a manual setpoint command (setSetPointAz/El)
+    _lastManualSetpointTime = millis();
+    if (_windTrackingActive) {
+        _logger.info("  Deactivating wind tracking due to manual command");
+        setWindTrackingActive(false);
+    }
+    _autoHomeActive = false;
+}
+
+// Control task only: forget the axis' motion history so it neither carries on
+// (Kalman velocity) nor lurches (PID/ramp, direction lock) when it next moves.
+void MotorSensorController::resetAxisMotionState(AxisState& axis, KalmanState& kf, float setpoint) {
+    kf = KalmanState();   // re-seeded from the setpoint when smooth tracking next runs
+    axis.errorIntegral = 0.0;
+    axis.prevRawError = 0.0;
+    axis.filteredDTerm = 0.0;
+    axis.prevPidOutput = 0.0;
+    axis.prevError = 0;
+    axis.dirLockDirection = 0;
+    axis.dirLockHasTracked = false;
+    axis.dirLockChangeCount = 0;
+    axis.dirLockPrevSetpoint = setpoint;
+    axis.dirLockLastUpdate = millis();
+}
+
+void MotorSensorController::cancelCalJog() {
+    // What handleCalibrationMode() does when a jog ends normally
+    if (_calMutex != NULL && xSemaphoreTake(_calMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        bool jogging = (_calRunTime != 0 || _calState != 0);
+        setPWM(_pwm_pin_az, 255);
+        setPWM(_pwm_pin_el, 255);
+        _calRunTime = 0;
+        _calAxis[0] = '\0';
+        _calState = 0;
+        xSemaphoreGive(_calMutex);
+        if (jogging) _logger.info("Calibration jog cancelled");
+    } else {
+        _logger.warn("STOP: calibration state busy - a running jog was not cancelled");
+    }
+}
+
 int MotorSensorController::convertPercentageToSpeed(float percentage, int minSpeed) {
     return (int)((1 - (percentage / 100.0)) * minSpeed);
 }
@@ -3123,10 +3339,16 @@ int MotorSensorController::convertSpeedToPercentage(float speed, int minSpeed) {
 }
 
 void MotorSensorController::playOdeToJoy() {
+    // The tune drives the AZ motor: not while the hard stop is latched
+    if (hardStop.load()) {
+        noteHardStopRefusal("PLAY_ODE");
+        return;
+    }
+
     // Stop motors and enter calibration mode temporarily
     setPWM(_pwm_pin_az, 255);
     setPWM(_pwm_pin_el, 255);
-    
+
     bool previousCalMode = calMode;
     activateCalMode(true);
     
@@ -3158,7 +3380,12 @@ void MotorSensorController::playOdeToJoy() {
     Serial.println("Playing Ode to Joy on motors...");
     
     for (int noteIndex = 0; noteIndex < sizeof(melody)/sizeof(melody[0]); noteIndex++) {
-        analogWriteFrequency(musicPin, melody[noteIndex]);   
+        // Hard stop engaged from another task: end the tune
+        if (hardStop.load()) {
+            _logger.info("Ode to Joy stopped: HARD STOP engaged");
+            break;
+        }
+        analogWriteFrequency(musicPin, melody[noteIndex]);
         analogWrite(musicPin, soundPWM);
         delay(noteDurations[noteIndex]);
         analogWrite(musicPin, 255);

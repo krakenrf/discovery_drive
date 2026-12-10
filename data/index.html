@@ -1,877 +1,836 @@
 <!DOCTYPE HTML>
 <html>
 <head>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Discovery Dish Rotator Web Control</title>
-  <meta charset="utf-8">
-  <link rel="stylesheet" type="text/css" href="styles.css">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Discovery Dish Rotator Web Control</title>
+<meta charset="utf-8">
+<link rel="stylesheet" type="text/css" href="styles.css">
 </head>
 <body>
-  <div class="section-box">
-    <div class="image-text-container">
-      <img src="Logo-Circle-Cream.png" alt="KrakenSDR Logo" class="logo">
-      <h1>Discovery Dish Rotator <br/> Web Control</h1>
-    </div>
-  </div>
-
-  <div class="section-box">
-    <h2>Manual Azimuth/Elevation Control</h2>
-    <div class="control-container az-el-container">
-      <form id="az-el-form" action="/update_variable" method="POST" onsubmit="return updateVariable();">
-        <label for="new_setpoint_az">Set Azimuth (-360 - 360):</label>
-        <input type="decimal" id="new_setpoint_az" name="new_setpoint_az" step="0.01" value="0.00">
-        <p class="error-text" id="error_message_az"></p>
-        <label for="new_setpoint_el" id="elSetpointLabel">Set Elevation (0 - 90):</label>
-        <input type="decimal" id="new_setpoint_el" name="new_setpoint_el" step="0.01" value="0.00">
-        <p class="error-text" id="error_message_el"></p>
-        <div class="button-container">
-          <input type="submit" value="Submit">
-          <button type="button" onclick="submitHome()">Home</button>
-          <button type="button" onclick="stopMotors()" class="stop-btn">STOP</button>
-        </div>
-        <div class="safe-mode-container">
-          <label class="safe-mode-label" id="safeModeLabel">SAFE MODE</label>
-          <label class="switch">
-            <input type="checkbox" id="safeModeToggle" onchange="toggleSafeMode()">
-            <span class="slider"></span>
-          </label>
-        </div>
-      </form>
-      <canvas id="skyplaneCanvas" width="350" height="350"></canvas>
-    </div>
-
-    <label>Nudge AZ:</label>
-    <div class="button-container">
-      <button type="button" class="nudge-btn" onclick="nudgeSetpoint('az', -10)">-10</button>
-      <button type="button" class="nudge-btn" onclick="nudgeSetpoint('az', -1)">-1</button>
-      <button type="button" class="nudge-btn" onclick="nudgeSetpoint('az', -0.1)">-0.1</button>
-      <button type="button" class="nudge-btn" onclick="nudgeSetpoint('az', 0.1)">+0.1</button>
-      <button type="button" class="nudge-btn" onclick="nudgeSetpoint('az', 1)">+1</button>
-      <button type="button" class="nudge-btn" onclick="nudgeSetpoint('az', 10)">+10</button>
-    </div>
-
-    <label>Nudge EL:</label>
-    <div class="button-container">
-      <button type="button" class="nudge-btn" onclick="nudgeSetpoint('el', -10)">-10</button>
-      <button type="button" class="nudge-btn" onclick="nudgeSetpoint('el', -1)">-1</button>
-      <button type="button" class="nudge-btn" onclick="nudgeSetpoint('el', -0.1)">-0.1</button>
-      <button type="button" class="nudge-btn" onclick="nudgeSetpoint('el', 0.1)">+0.1</button>
-      <button type="button" class="nudge-btn" onclick="nudgeSetpoint('el', 1)">+1</button>
-      <button type="button" class="nudge-btn" onclick="nudgeSetpoint('el', 10)">+10</button>
-    </div>
-  </div>
-
-  <div class="section-box">
-    <h2>Rotator Status</h2>
-    <div class="status-grid">
-      <div class="status-item"><span class="status-label">Corrected Angle AZ</span><span class="status-value"><span id="correctedAngle_az">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Corrected Angle EL</span><span class="status-value"><span id="correctedAngle_el">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Azimuth Setpoint</span><span class="status-value"><span id="setpoint_az">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Elevation Setpoint</span><span class="status-value"><span id="setpoint_el">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Azimuth Error</span><span class="status-value"><span id="error_az">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Elevation Error</span><span class="status-value"><span id="error_el">Loading...</span></span></div>
-    </div>
-    <div class="status-grid">
-      <div class="status-item"><span class="status-label">Azimuth State</span><span class="status-value"><span id="setPointState_az">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Elevation State</span><span class="status-value"><span id="setPointState_el">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">AZ Motor Latched</span><span class="status-value"><span id="isAzMotorLatched">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">EL Motor Latched</span><span class="status-value"><span id="isElMotorLatched">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">AZ Motor Speed</span><span class="status-value"><span id="motorSpeedPctAz">Loading...</span>%</span></div>
-      <div class="status-item"><span class="status-label">EL Motor Speed</span><span class="status-value"><span id="motorSpeedPctEl">Loading...</span>%</span></div>
-      <div class="status-item"><span class="status-label">Tolerance AZ</span><span class="status-value"><span id="toleranceAz">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Tolerance EL</span><span class="status-value"><span id="toleranceEl">Loading...</span></span></div>
-    </div>
-    <div class="status-grid">
-      <div class="status-item"><span class="status-label">Direction Lock</span><span class="status-value"><span id="directionLockStatus">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Smooth Tracking</span><span class="status-value"><span id="smoothTrackingActive">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Kalman AZ Vel</span><span class="status-value"><span id="kalmanAzVel">-</span></span></div>
-      <div class="status-item"><span class="status-label">Kalman EL Vel</span><span class="status-value"><span id="kalmanElVel">-</span></span></div>
-    </div>
-    <div class="status-grid">
-      <div class="status-item"><span class="status-label">Elevation Tare Angle</span><span class="status-value"><span id="el_startAngle">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Needs Unwind</span><span class="status-value"><span id="needs_unwind">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Serial Active</span><span class="status-value"><span id="serialActive">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Safe Mode</span><span class="status-value"><span id="safeModeStatus">Loading...</span></span></div>
-    </div>
-    <div class="status-grid">
-      <div class="status-item"><span class="status-label">AZ Sensor Hold (I2C)</span><span class="status-value"><span id="i2cErrorFlag_az">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">EL Sensor Hold (I2C)</span><span class="status-value"><span id="i2cErrorFlag_el">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Low Voltage Hold</span><span class="status-value"><span id="lowVoltageHold">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">AZ Sensor Ready</span><span class="status-value"><span id="azSensorReady">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">EL Sensor Ready</span><span class="status-value"><span id="elSensorReady">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">AZ Sensor I2C Errors</span><span class="status-value"><span id="i2cErrorCount_az">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">EL Sensor I2C Errors</span><span class="status-value"><span id="i2cErrorCount_el">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">I2C Bus Recoveries</span><span class="status-value"><span id="i2cBusRecoveries">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">AZ Sensor Address Repairs</span><span class="status-value"><span id="azAddressRepairs">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">INA219 Available</span><span class="status-value"><span id="ina219Available">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">INA219 Read Error Count</span><span class="status-value"><span id="ina219ErrorCount">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Free RAM (heap)</span><span class="status-value"><span id="freeHeap">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Lowest Free RAM</span><span class="status-value"><span id="minFreeHeap">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Largest Free Block</span><span class="status-value"><span id="maxAllocHeap">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Bad Angle Error</span><span class="status-value"><span id="badAngleFlag">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Magnet Error</span><span class="status-value"><span id="magnetFault">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Fault Tripped</span><span class="status-value"><span id="faultTripped">Loading...</span></span></div>
-    </div>
-    <div class="status-grid">
-      <div class="status-item"><span class="status-label">Input Voltage (V)</span><span class="status-value"><span id="inputVoltage">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Current Draw (A)</span><span class="status-value"><span id="currentDraw">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Rotator Power Draw (W)</span><span class="status-value"><span id="rotatorPowerDraw">Loading...</span></span></div>
-    </div>
-    <div class="status-grid">
-      <div class="status-item"><span class="status-label">Wind Stow Active</span><span class="status-value"><span id="windStowActive">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Wind Stow Status</span><span class="status-value"><span id="windStowStatus">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Wind Data Age</span><span class="status-value"><span id="windDataAge">Loading...</span></span></div>
-      <div class="status-item"><span class="status-label">Wind Tracking Active</span><span class="status-value"><span id="windTrackingActive">Loading...</span></span></div>
-      <div class="status-item status-item-wide"><span class="status-label">Wind Stow Reason</span><span class="status-value"><span id="windStowReason">Loading...</span></span></div>
-    </div>
-
-    <h3>Debug Level Control</h3>
-    <p>Note that Serial Error Output must be disabled if you are using the Serial rotctl interface, or it will interfere with rotctl messages.</p>
-    <table>
-      <tr>
-        <th>Parameter</th>
-        <th>Value</th>
-        <th>Default</th>
-      </tr>
-      <tr>
-        <td>Current Debug Level</td>
-        <td><span id="currentDebugLevel" class="editable" data-type="select" data-param="debugLevel" data-endpoint="/setDebugLevel" data-options="0:0 - NONE,1:1 - ERROR,2:2 - WARN,3:3 - INFO,4:4 - DEBUG,5:5 - VERBOSE">Loading...</span></td>
-        <td>1 (ERROR)</td>
-      </tr>
-      <tr>
-        <td>Serial Debug Output Disabled</td>
-        <td><span id="serialOutputDisabled" class="editable" data-type="toggle" data-on-label="True" data-off-label="False" data-on-url="/setSerialOutputDisabled?disabled=true" data-off-url="/setSerialOutputDisabled?disabled=false">Loading...</span></td>
-        <td>False</td>
-      </tr>
-    </table>
-
-    <div class="error-messages-section">
-      <h3>System Messages</h3>
-      <div class="error-messages-container">
-        <button id="pauseScrollBtn" onclick="toggleLogScrollPause()">Pause</button>
-        <button id="clearErrorsBtn" onclick="clearErrorMessages()">Clear Messages</button>
-        <button id="downloadLogsBtn" onclick="downloadLogs()">Download Logs</button>
-        <textarea id="errorMessages" readonly placeholder="No system messages..."></textarea>
-      </div>
-    </div>
-  </div>
-
-  <div class="section-box">
-    <h2>Web Connection Setup</h2>
-    <p>Click a value to edit. Changing these will restart the device.</p>
-    <table>
-      <tr>
-        <th>Parameter</th>
-        <th>Value</th>
-        <th>Default</th>
-      </tr>
-      <tr>
-        <td>Hostname</td>
-        <td><span id="hostname" class="editable" data-param="hostname" data-endpoint="/setHostname" data-confirm="Changing the hostname will restart the device. Continue?">Loading...</span></td>
-        <td>discoverydrive</td>
-      </tr>
-      <tr>
-        <td>HTTP Port</td>
-        <td><span id="http_port" class="editable" data-param="http_port" data-endpoint="/setPorts" data-input-type="int" data-min="1" data-max="65535" data-confirm="Changing the port will restart the device. Continue?">Loading...</span></td>
-        <td>80</td>
-      </tr>
-      <tr>
-        <td>Rotctl Port</td>
-        <td><span id="rotctl_port" class="editable" data-param="rotctl_port" data-endpoint="/setPorts" data-input-type="int" data-min="1" data-max="65535" data-confirm="Changing the port will restart the device. Continue?">Loading...</span></td>
-        <td>4533</td>
-      </tr>
-    </table>
-  </div>
-
-  <div class="section-box">
-    <h2>WiFi Setup</h2>
-    <form action='/setWiFi' method='POST'>
-      <table>
-        <tr>
-          <th>Parameter</th>
-          <th>Value</th>
-        </tr>
-        <tr>
-          <td>Current SSID</td>
-          <td><span id="wifissid">Loading...</span></td>
-        </tr>
-        <tr>
-          <td>New SSID</td>
-          <td><input type='text' id='ssid' name='ssid' class='table-input' placeholder='Enter SSID'></td>
-        </tr>
-        <tr>
-          <td>New Password</td>
-          <td><input type='password' id='password' name='password' class='table-input' placeholder='Enter password'></td>
-        </tr>
-        <tr>
-          <td>Hotspot Mode</td>
-          <td><select id="hotspotSelect" class="table-input" onchange="toggleHotspotMode()"><option value="off">OFF</option><option value="on">ON</option></select><input type="hidden" id="hotspotHidden" name="" value=""></td>
-        </tr>
-        <tr>
-          <td>Channel Lock</td>
-          <td><select id="wifiChanLock" name="wifi_chan_lock" class="table-input"><option value="0">Auto</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option><option value="11">11</option><option value="12">12</option><option value="13">13</option></select></td>
-        </tr>
-      </table>
-      <input type='submit' value='Set WiFi'>
-    </form>
-  </div>
-
-  <div class="section-box">
-    <h2>WiFi Status</h2>
-    <table>
-      <tr>
-        <th>Parameter</th>
-        <th>Value</th>
-      </tr>
-      <tr>
-        <td>Rotator IP Address</td>
-        <td><span id="ip_addr">Loading...</span> <span class="copy-icon" onclick="copyToClipboard('ip_addr', this)" title="Copy to clipboard">&#x1F4CB;</span></td>
-      </tr>
-      <tr>
-        <td>Rotctl Client IP</td>
-        <td><span id="rotctl_client_ip">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>WiFi RSSI</td>
-        <td><span id="rssi">Loading...</span> <span id="signalBars" style="display:inline-flex;align-items:flex-end;vertical-align:baseline;margin-left:6px"><span class="signal"><span id="bar1" class="bar bar1"></span></span><span class="signal"><span id="bar2" class="bar bar2"></span></span><span class="signal"><span id="bar3" class="bar bar3"></span></span><span class="signal"><span id="bar4" class="bar bar4"></span></span></span></td>
-      </tr>
-      <tr>
-        <td>WiFi BSSID (Mac Address)</td>
-        <td><span id="bssid">Loading...</span></td>
-      </tr>
-      <tr>
-        <td>WiFi Channel</td>
-        <td><span id="wifi_channel">Loading...</span></td>
-      </tr>
-    </table>
-  </div>
-
-  <div class="section-box">
-    <h2>Calibration</h2>
-    <p>WARNING: Turning calibration ON has the potential to permanently break your rotator (especially elevation)!</p>
-    <p>WARNING: Only activate calibration if you know what you are doing!</p>
-
-    <table>
-      <tr>
-        <th>Parameter</th>
-        <th>Value</th>
-      </tr>
-      <tr>
-        <td>Cal Mode</td>
-        <td><span id="calMode" class="editable" data-type="toggle" data-on-url="/calon" data-off-url="/caloff">Loading...</span></td>
-      </tr>
-    </table>
-
-    <div id="calMoveSection" style="display:none">
-    <h3>Manual Motor Movement</h3>
-
-    <label>AZ Move: </label>
-    <p>
-      <button onclick="moveAz(3000)">&lt&lt&lt</button>
-      <button onclick="moveAz(600)">&lt&lt</button>
-      <button onclick="moveAz(250)">&lt</button>
-      <button onclick="moveAz(-250)">&gt</button>
-      <button onclick="moveAz(-600)">&gt&gt</button>
-      <button onclick="moveAz(-3000)">&gt&gt&gt</button>
-    </p>
-
-    <label>EL Move: </label>
-    <p>
-      <button onclick="moveEl(-3000)">&lt&lt&lt</button>
-      <button onclick="moveEl(-600)">&lt&lt</button>
-      <button onclick="moveEl(-250)">&lt</button>
-      <button onclick="moveEl(250)">&gt</button>
-      <button onclick="moveEl(600)">&gt&gt</button>
-      <button onclick="moveEl(3000)">&gt&gt&gt</button>
-    </p>
-    <p>
-      <button onclick="calEl()">Tare Elevation</button>
-    </p>
-    </div>
-
-    <h3>Angle Offsets</h3>
-    <p>Use these offsets to correct for systematic angle errors. Click a value to edit it.</p>
-
-    <table>
-      <tr>
-        <th>Parameter</th>
-        <th>Value</th>
-      </tr>
-      <tr>
-        <td>Azimuth Angle Offset</td>
-        <td><span id="azOffset" class="editable" data-param="azOffset" data-endpoint="/setAngleOffsets" data-input-type="number" data-min="-180" data-max="180">Loading...</span>°</td>
-      </tr>
-      <tr>
-        <td>Elevation Angle Offset</td>
-        <td><span id="elOffset" class="editable" data-param="elOffset" data-endpoint="/setAngleOffsets" data-input-type="number" data-min="-5" data-max="5">Loading...</span>°</td>
-      </tr>
-    </table>
-  </div>
-
-  <div class="section-box">
-    <h2>Motor and Movement Settings</h2>
-    <p>Click any speed value to edit it directly. Max speed restrictions only apply when both motors are moving.</p>
-    <table>
-      <tr>
-        <th>Parameter</th>
-        <th>Value</th>
-        <th>Default</th>
-      </tr>
-      <tr>
-        <td>Max Dual Motor Azimuth Speed</td>
-        <td><span id="maxDualMotorAzSpeed" class="editable" data-param="maxDualMotorAzSpeed" data-endpoint="/setDualMotorMaxSpeed" data-input-type="int" data-min="0" data-max="100">Loading...</span>%</td>
-        <td>100%</td>
-      </tr>
-      <tr>
-        <td>Max Dual Motor Elevation Speed</td>
-        <td><span id="maxDualMotorElSpeed" class="editable" data-param="maxDualMotorElSpeed" data-endpoint="/setDualMotorMaxSpeed" data-input-type="int" data-min="0" data-max="100">Loading...</span>%</td>
-        <td>100%</td>
-      </tr>
-      <tr>
-        <td>Max Single Motor Azimuth Speed</td>
-        <td><span id="maxSingleMotorAzSpeed" class="editable" data-param="maxSingleMotorAzSpeed" data-endpoint="/setSingleMotorMaxSpeed" data-input-type="int" data-min="0" data-max="100">Loading...</span>%</td>
-        <td>100%</td>
-      </tr>
-      <tr>
-        <td>Max Single Motor Elevation Speed</td>
-        <td><span id="maxSingleMotorElSpeed" class="editable" data-param="maxSingleMotorElSpeed" data-endpoint="/setSingleMotorMaxSpeed" data-input-type="int" data-min="0" data-max="100">Loading...</span>%</td>
-        <td>100%</td>
-      </tr>
-      <tr>
-        <td>Single Motor Mode</td>
-        <td><span id="singleMotorModeText" class="editable" data-type="toggle" data-on-url="/setSingleMotorModeOn" data-off-url="/setSingleMotorModeOff">Loading...</span></td>
-        <td>OFF</td>
-      </tr>
-      <tr>
-        <td>Negative Elevation (-90 to 90)</td>
-        <td><span id="extendedElEnabled" class="editable" data-type="toggle" data-on-url="/extendedElOn" data-off-url="/extendedElOff">Loading...</span></td>
-        <td>OFF</td>
-      </tr>
-      <tr id="flipModeRow" style="display:none">
-        <td>Flip Mode (0 to 180)</td>
-        <td><span id="flipModeEnabled" class="editable" data-type="toggle" data-on-url="/flipModeOn" data-off-url="/flipModeOff">Loading...</span></td>
-        <td>OFF</td>
-      </tr>
-    </table>
-    <p><strong>WARNING:</strong> Negative elevation could jam your rotator if a dish or large antenna is attached.</p>
-    <p><strong>Flip Mode:</strong> requires Negative Elevation. Re-expresses the elevation axis as 0&deg;&ndash;180&deg; (0=zenith, 90=horizon, 180=flipped over) so a satellite pass over zenith can be tracked without rotating azimuth 180&deg;. Enabling moves the dish to flip 0&deg; (zenith).</p>
-
-    <table>
-      <tr>
-        <th>Parameter</th>
-        <th>Value</th>
-        <th>Default</th>
-      </tr>
-      <tr>
-        <td>Auto-Home</td>
-        <td><span id="autoHomeEnabled" class="editable" data-type="toggle" data-on-url="/autoHomeOn" data-off-url="/autoHomeOff">Loading...</span></td>
-        <td>OFF</td>
-      </tr>
-      <tr>
-        <td>Auto-Home Timeout</td>
-        <td><span id="autoHomeMins" class="editable" data-param="autoHomeMins" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="1" data-max="60">Loading...</span> minutes</td>
-        <td>3 minutes</td>
-      </tr>
-    </table>
-    <p>Auto-Home returns the dish to its home position after no setpoints for the configured timeout.</p>
-
-    <table>
-      <tr>
-        <th>Parameter</th>
-        <th>Value</th>
-        <th>Default</th>
-      </tr>
-      <tr>
-        <td>Smooth Tracking</td>
-        <td><span id="smoothTrackingEnabled" class="editable" data-type="toggle" data-on-url="/smoothTrackingOn" data-off-url="/smoothTrackingOff">Loading...</span></td>
-        <td>OFF</td>
-      </tr>
-    </table>
-    <p>Smooth tracking uses a Kalman filter to interpolate setpoints. Reduces output torque &mdash; only for low-torque situations (e.g. cameras).</p>
-  </div>
-
-  <div class="section-box">
-    <h2>Stellarium Connection Settings</h2>
-    <p>For Stellarium connections make sure that you have the "Remote Control" plugin enabled in Stellarium.</p>
-    <p>Note that turning on Stellarium Polling will disable any rotctl connection.</p>
-    <table>
-      <tr>
-        <th>Parameter</th>
-        <th>Value</th>
-        <th>Default</th>
-      </tr>
-      <tr>
-        <td>Stellarium Polling</td>
-        <td><span id="stellariumPollingOn" class="editable" data-type="toggle" data-on-url="/stellariumOn" data-off-url="/stellariumOff">Loading...</span></td>
-        <td>OFF</td>
-      </tr>
-      <tr>
-        <td>Stellarium Server IP</td>
-        <td><span id="stellariumServerIPText" class="editable" data-param="stellariumServerIP" data-endpoint="/setStellarium">Loading...</span></td>
-        <td>-</td>
-      </tr>
-      <tr>
-        <td>Stellarium Server Port</td>
-        <td><span id="stellariumServerPortText" class="editable" data-param="stellariumServerPort" data-endpoint="/setStellarium" data-input-type="int" data-min="1" data-max="65535">Loading...</span></td>
-        <td>8090</td>
-      </tr>
-      <tr>
-        <td>Stellarium Connection Active</td>
-        <td><span id="stellariumConnActive">Loading...</span></td>
-        <td>Disconnected</td>
-      </tr>
-    </table>
-  </div>
-
-  <div class="section-box">
-    <h2>Weather Information & Wind Monitoring</h2>
-    <p>Monitor current wind conditions and forecasts to optimize dish positioning and safety.</p>
-    <p><strong>Powered by WeatherAPI.com</strong> - Requires a free API key from <a href="https://www.weatherapi.com/" target="_blank">weatherapi.com</a></p>
-
-    <h3>Wind Safety Configuration</h3>
-    <p>Click threshold values to edit them directly.</p>
-    <table>
-      <tr>
-        <th>Parameter</th>
-        <th>Value</th>
-        <th>Description</th>
-      </tr>
-      <tr>
-        <td>Emergency Wind Stow</td>
-        <td><span id="windSafetyEnabled" class="editable" data-type="toggle" data-on-url="/windSafetyOn" data-off-url="/windSafetyOff">Loading...</span></td>
-        <td>Automatically stow dish when wind conditions are unsafe</td>
-      </tr>
-      <tr>
-        <td>Wind-Based Home Position</td>
-        <td><span id="windBasedHomeEnabled" class="editable" data-type="toggle" data-on-url="/windBasedHomeOn" data-off-url="/windBasedHomeOff">Loading...</span></td>
-        <td>Set HOME position based on current wind direction</td>
-      </tr>
-      <tr>
-        <td>Sun/Moon Compass Display</td>
-        <td><span id="showSunMoon" class="editable" data-type="toggle" data-on-url="/showSunMoonOn" data-off-url="/showSunMoonOff">Loading...</span></td>
-        <td>Show sun and moon positions on the compass</td>
-      </tr>
-      <tr>
-        <td>Weather Units</td>
-        <td><span id="weatherUnits" class="editable" data-type="toggle" data-on-url="/unitsImperial" data-off-url="/unitsMetric" data-on-label="Imperial" data-off-label="Metric">Loading...</span></td>
-        <td>Display weather in Imperial or Metric units</td>
-      </tr>
-      <tr>
-        <td>Wind Speed Threshold</td>
-        <td><span id="windSpeedThreshold" class="editable" data-param="windSpeedThreshold" data-endpoint="/setWindThresholds" data-input-type="number" data-min="10" data-max="200" data-convert="speed">Loading...</span> <span id="unitWindSpeedThreshold">km/h</span></td>
-        <td>Max sustained wind speed before emergency stow</td>
-      </tr>
-      <tr>
-        <td>Wind Gust Threshold</td>
-        <td><span id="windGustThreshold" class="editable" data-param="windGustThreshold" data-endpoint="/setWindThresholds" data-input-type="number" data-min="10" data-max="200" data-convert="speed">Loading...</span> <span id="unitWindGustThreshold">km/h</span></td>
-        <td>Max wind gust before emergency stow</td>
-      </tr>
-      <tr>
-        <td>Emergency Stow Status</td>
-        <td><span id="emergencyStowActive">Loading...</span></td>
-        <td>Current stow status</td>
-      </tr>
-      <tr>
-        <td>Stow Direction</td>
-        <td><span id="stowDirection">Loading...</span>°</td>
-        <td>Current safe stow azimuth position</td>
-      </tr>
-    </table>
-
-    <div id="windStowAlert" class="alert-box">
-      <span id="windStowMessage"></span>
-    </div>
-    <br>
-    <table>
-      <tr>
-        <th>Parameter</th>
-        <th>Value</th>
-        <th>Default</th>
-      </tr>
-      <tr>
-        <td>Weather Polling</td>
-        <td><span id="weatherEnabled" class="editable" data-type="toggle" data-on-url="/weatherOn" data-off-url="/weatherOff">Loading...</span></td>
-        <td>ON</td>
-      </tr>
-      <tr>
-        <td>API Key Configured</td>
-        <td><span id="weatherApiKeyConfigured">Loading...</span></td>
-        <td>NO</td>
-      </tr>
-      <tr>
-        <td>Location Configured</td>
-        <td><span id="weatherLocationConfigured">Loading...</span></td>
-        <td>NO</td>
-      </tr>
-      <tr>
-        <td>Latitude</td>
-        <td><span id="weatherLatitude" class="editable" data-param="latitude" data-endpoint="/setWeatherLocation" data-input-type="number" data-min="-90" data-max="90" data-pair="weatherLongitude:longitude">Loading...</span></td>
-        <td>Not Set</td>
-      </tr>
-      <tr>
-        <td>Longitude</td>
-        <td><span id="weatherLongitude" class="editable" data-param="longitude" data-endpoint="/setWeatherLocation" data-input-type="number" data-min="-180" data-max="180" data-pair="weatherLatitude:latitude">Loading...</span></td>
-        <td>Not Set</td>
-      </tr>
-      <tr>
-        <td>Data Valid</td>
-        <td><span id="weatherDataValid">Loading...</span></td>
-        <td>NO</td>
-      </tr>
-      <tr>
-        <td>Last Update</td>
-        <td><span id="weatherLastUpdate">Loading...</span></td>
-        <td>From WeatherAPI</td>
-      </tr>
-    </table>
-
-    <h3>Configuration</h3>
-
-    <form action='/setWeatherApiKey' method='POST'>
-      <label for='weatherApiKey'>WeatherAPI.com API Key:</label>
-      <input type='text' id='weatherApiKey' name='weatherApiKey' placeholder='Enter your API key from weatherapi.com' maxlength='64'>
-      <input type='submit' value='Set API Key'>
-    </form>
-
-    <button type="button" onclick="forceWeatherUpdate()">Force Update</button>
-
-    <h3>Current Weather Conditions</h3>
-    <table>
-      <tr>
-        <th>Measurement</th>
-        <th>Value</th>
-        <th>Unit</th>
-      </tr>
-      <tr>
-        <td>Condition</td>
-        <td><span id="currentConditionText">N/A</span></td>
-        <td></td>
-      </tr>
-      <tr>
-        <td>Temperature</td>
-        <td><span id="currentTempC">N/A</span></td>
-        <td><span id="unitCurrentTemp">&deg;C</span></td>
-      </tr>
-      <tr>
-        <td>Humidity</td>
-        <td><span id="currentHumidity">N/A</span></td>
-        <td>%</td>
-      </tr>
-      <tr>
-        <td>Precipitation</td>
-        <td><span id="currentPrecipMm">N/A</span></td>
-        <td><span id="unitCurrentPrecip">mm</span></td>
-      </tr>
-      <tr>
-        <td>Wind Speed</td>
-        <td><span id="currentWindSpeed">N/A</span></td>
-        <td><span id="unitCurrentWindSpeed">km/h</span></td>
-      </tr>
-      <tr>
-        <td>Wind Direction</td>
-        <td><span id="currentWindDirection">N/A</span></td>
-        <td>degrees</td>
-      </tr>
-      <tr>
-        <td>Wind Gusts</td>
-        <td><span id="currentWindGust">N/A</span></td>
-        <td><span id="unitCurrentWindGust">km/h</span></td>
-      </tr>
-      <tr>
-        <td>Lightning/Storm</td>
-        <td><span id="currentIsThunderstorm">N/A</span></td>
-        <td></td>
-      </tr>
-      <tr>
-        <td>Observation Time</td>
-        <td><span id="currentWeatherTime">N/A</span></td>
-        <td>Local</td>
-      </tr>
-    </table>
-
-    <h3>Weather Forecast (Next 3 Hours)</h3>
-    <div class="table-scroll-container">
-    <table>
-      <tr>
-        <th>Hour</th>
-        <th>Time</th>
-        <th>Condition</th>
-        <th><span id="unitForecastTemp">Temp (&deg;C)</span></th>
-        <th><span id="unitForecastWind">Wind (km/h)</span></th>
-        <th>Dir (&deg;)</th>
-        <th><span id="unitForecastGust">Gust (km/h)</span></th>
-        <th><span id="unitForecastPrecip">Precip (mm)</span></th>
-        <th><span id="unitForecastSnow">Snow (cm)</span></th>
-        <th>Humidity (%)</th>
-        <th>Storm</th>
-      </tr>
-      <tr>
-        <td>+1</td>
-        <td><span id="forecastTime0">N/A</span></td>
-        <td><span id="forecastCondition0">N/A</span></td>
-        <td><span id="forecastTemp0">N/A</span></td>
-        <td><span id="forecastWindSpeed0">N/A</span></td>
-        <td><span id="forecastWindDirection0">N/A</span></td>
-        <td><span id="forecastWindGust0">N/A</span></td>
-        <td><span id="forecastPrecip0">N/A</span></td>
-        <td><span id="forecastSnow0">N/A</span></td>
-        <td><span id="forecastHumidity0">N/A</span></td>
-        <td><span id="forecastStorm0">N/A</span></td>
-      </tr>
-      <tr>
-        <td>+2</td>
-        <td><span id="forecastTime1">N/A</span></td>
-        <td><span id="forecastCondition1">N/A</span></td>
-        <td><span id="forecastTemp1">N/A</span></td>
-        <td><span id="forecastWindSpeed1">N/A</span></td>
-        <td><span id="forecastWindDirection1">N/A</span></td>
-        <td><span id="forecastWindGust1">N/A</span></td>
-        <td><span id="forecastPrecip1">N/A</span></td>
-        <td><span id="forecastSnow1">N/A</span></td>
-        <td><span id="forecastHumidity1">N/A</span></td>
-        <td><span id="forecastStorm1">N/A</span></td>
-      </tr>
-      <tr>
-        <td>+3</td>
-        <td><span id="forecastTime2">N/A</span></td>
-        <td><span id="forecastCondition2">N/A</span></td>
-        <td><span id="forecastTemp2">N/A</span></td>
-        <td><span id="forecastWindSpeed2">N/A</span></td>
-        <td><span id="forecastWindDirection2">N/A</span></td>
-        <td><span id="forecastWindGust2">N/A</span></td>
-        <td><span id="forecastPrecip2">N/A</span></td>
-        <td><span id="forecastSnow2">N/A</span></td>
-        <td><span id="forecastHumidity2">N/A</span></td>
-        <td><span id="forecastStorm2">N/A</span></td>
-      </tr>
-    </table>
-    </div>
-
-    <h3>Sun & Moon Position</h3>
-    <table>
-      <tr>
-        <th>Body</th>
-        <th>Azimuth</th>
-        <th>Elevation</th>
-        <th>Status</th>
-      </tr>
-      <tr>
-        <td>Sun</td>
-        <td><span id="sunAzimuth">N/A</span></td>
-        <td><span id="sunElevation">N/A</span></td>
-        <td><span id="sunStatus">N/A</span></td>
-      </tr>
-      <tr>
-        <td>Moon</td>
-        <td><span id="moonAzimuth">N/A</span></td>
-        <td><span id="moonElevation">N/A</span></td>
-        <td><span id="moonStatus">N/A</span></td>
-      </tr>
-    </table>
-
-    <div id="weatherErrorDiv" class="alert-box">
-      <span id="weatherError"></span>
-    </div>
-
-    <p><strong>Note:</strong> Get your free API key from <a href="https://www.weatherapi.com/signup.aspx" target="_blank">WeatherAPI.com</a>. Free tier includes 1 million calls per month.</p>
-  </div>
-
-  <div class="section-box">
-    <h2>ESP32 Control Panel & Security</h2>
-    <p>Set username and password to blank to disable login. The only way to reset a forgotten password is via serial command "RESET_WEB_PW".</p>
-
-    <form action='/setPassword' method='POST'>
-      <table>
-        <tr>
-          <th>Parameter</th>
-          <th>Value</th>
-        </tr>
-        <tr>
-          <td>Password Active</td>
-          <td><span id="passwordStatus">Loading...</span></td>
-        </tr>
-        <tr>
-          <td>Current Username</td>
-          <td><span id="loginUserDisplay">Loading...</span></td>
-        </tr>
-        <tr>
-          <td>New Username</td>
-          <td><input type='text' id='loginUser' name='loginUser' class='table-input' placeholder='Enter username'></td>
-        </tr>
-        <tr>
-          <td>New Password</td>
-          <td><input type='password' id='loginPassword' name='loginPassword' class='table-input' placeholder='Enter password'></td>
-        </tr>
-      </table>
-      <input type='submit' value='Set Credentials'>
-    </form>
-
-    <button type="button" onclick="confirmRestartESP32()" class="danger-btn">Restart ESP32</button>
-    <button type="button" onclick="confirmResetNeedsUnwind()" class="danger-btn">Reset Needs Unwind</button>
-    <button type="button" onclick="confirmResetEEPROM()" class="danger-btn">Reset EEPROM</button>
-  </div>
-
-  <div class="section-box">
-    <h2>Firmware & Web Assets Update</h2>
-    <p>Update firmware (.bin files) and web interface files separately</p>
-    <p><strong>Supported files:</strong> .bin (firmware), .html, .css, .js, .png, .jpg, .jpeg</p>
-    <p><strong>Maximum file size:</strong> 3MB per upload</p>
-
-    <form action="/ota" method="GET">
-      <button type="submit">Go to OTA Update Page</button>
-    </form>
-
-    <p><strong>Warning:</strong> Firmware updates will restart the device. Web file updates take effect immediately.</p>
-  </div>
-
-  <div class="section-box">
-      <h2>Advanced Motor Parameters</h2>
-      <p><strong>WARNING:</strong> Only modify these parameters if you understand their impact on motor control behavior.</p>
-      <p>Click any value to edit it directly.</p>
-
-      <label>Show Advanced Parameters:</label>
-      <p>
-        <label class="switch">
-          <input type="checkbox" id="showAdvanced" onchange="toggleAdvancedParams()">
-          <span class="slider"></span>
-        </label>
-      </p>
-
-      <div id="advancedParamsSection" style="display:none">
-        <table>
-          <tr>
-            <th>Parameter</th>
-            <th>Value</th>
-            <th>Range</th>
-            <th>Description</th>
-          </tr>
-          <tr><td colspan="4" class="table-group-header">PID Control &mdash; Elevation</td></tr>
-          <tr>
-            <td>P_el (P-Gain)</td>
-            <td><span id="P_el" class="editable" data-param="P_el" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="0" data-max="1000">Loading...</span></td>
-            <td>0-1000</td>
-            <td>Proportional gain. Default: 100</td>
-          </tr>
-          <tr>
-            <td>I_el (I-Gain)</td>
-            <td><span id="I_el" class="editable" data-param="I_el" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0" data-max="1000">Loading...</span></td>
-            <td>0-1000</td>
-            <td>Integral gain. Default: 0</td>
-          </tr>
-          <tr>
-            <td>D_el (D-Gain)</td>
-            <td><span id="D_el" class="editable" data-param="D_el" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0" data-max="1000">Loading...</span></td>
-            <td>0-1000</td>
-            <td>Derivative gain. Default: 0</td>
-          </tr>
-          <tr><td colspan="4" class="table-group-header">PID Control &mdash; Azimuth</td></tr>
-          <tr>
-            <td>P_az (P-Gain)</td>
-            <td><span id="P_az" class="editable" data-param="P_az" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="0" data-max="1000">Loading...</span></td>
-            <td>0-1000</td>
-            <td>Proportional gain. Default: 50</td>
-          </tr>
-          <tr>
-            <td>I_az (I-Gain)</td>
-            <td><span id="I_az" class="editable" data-param="I_az" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0" data-max="1000">Loading...</span></td>
-            <td>0-1000</td>
-            <td>Integral gain. Default: 2</td>
-          </tr>
-          <tr>
-            <td>D_az (D-Gain)</td>
-            <td><span id="D_az" class="editable" data-param="D_az" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0" data-max="1000">Loading...</span></td>
-            <td>0-1000</td>
-            <td>Derivative gain. Default: 35</td>
-          </tr>
-          <tr><td colspan="4" class="table-group-header">Motor Speeds & Tolerances</td></tr>
-          <tr>
-            <td>MIN_EL_SPEED</td>
-            <td><span id="MIN_EL_SPEED" class="editable" data-param="MIN_EL_SPEED" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="0" data-max="255">Loading...</span></td>
-            <td>0-255</td>
-            <td>Min PWM for elevation motor. Lower = faster. Default: 50</td>
-          </tr>
-          <tr>
-            <td>MIN_AZ_SPEED</td>
-            <td><span id="MIN_AZ_SPEED" class="editable" data-param="MIN_AZ_SPEED" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="0" data-max="255">Loading...</span></td>
-            <td>0-255</td>
-            <td>Min PWM for azimuth motor. Lower = faster. Default: 100</td>
-          </tr>
-          <tr>
-            <td>MIN_AZ_TOLERANCE</td>
-            <td><span id="MIN_AZ_TOLERANCE" class="editable" data-param="MIN_AZ_TOLERANCE" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0.01" data-max="10">Loading...</span>°</td>
-            <td>0.01-10.0</td>
-            <td>Initial azimuth tolerance. Default: 0.1°</td>
-          </tr>
-          <tr>
-            <td>MIN_EL_TOLERANCE</td>
-            <td><span id="MIN_EL_TOLERANCE" class="editable" data-param="MIN_EL_TOLERANCE" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0.01" data-max="10">Loading...</span>°</td>
-            <td>0.01-10.0</td>
-            <td>Initial elevation tolerance. Default: 0.1°</td>
-          </tr>
-          <tr><td colspan="4" class="table-group-header">Safety Thresholds</td></tr>
-          <tr>
-            <td>MAX_FAULT_POWER_AZ</td>
-            <td><span id="MAX_FAULT_POWER_AZ" class="editable" data-param="MAX_FAULT_POWER_AZ" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="1" data-max="25">Loading...</span>W</td>
-            <td>1-25</td>
-            <td>Max AZ power before fault. Default: 8W</td>
-          </tr>
-          <tr>
-            <td>MAX_FAULT_POWER_EL</td>
-            <td><span id="MAX_FAULT_POWER_EL" class="editable" data-param="MAX_FAULT_POWER_EL" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="1" data-max="25">Loading...</span>W</td>
-            <td>1-25</td>
-            <td>Max EL power before fault. Default: 7W</td>
-          </tr>
-          <tr>
-            <td>MAX_FAULT_POWER_TOTAL</td>
-            <td><span id="MAX_FAULT_POWER_TOTAL" class="editable" data-param="MAX_FAULT_POWER_TOTAL" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="1" data-max="25">Loading...</span>W</td>
-            <td>1-25</td>
-            <td>Max total power (both motors). Default: 10W</td>
-          </tr>
-          <tr>
-            <td>MIN_VOLTAGE_THRESHOLD</td>
-            <td><span id="MIN_VOLTAGE_THRESHOLD" class="editable" data-param="MIN_VOLTAGE_THRESHOLD" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="1" data-max="20">Loading...</span>V</td>
-            <td>1-20</td>
-            <td>Min voltage before fault. Default: 6V</td>
-          </tr>
-          <tr><td colspan="4" class="table-group-header">Smooth Tracking (Kalman Filter)</td></tr>
-          <tr>
-            <td>Kalman Q</td>
-            <td><span id="smKalQ" class="editable" data-param="smKalQ" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0.01" data-max="100">Loading...</span></td>
-            <td>0.01-100</td>
-            <td>Process noise. Higher = faster tracking. Default: 1.0</td>
-          </tr>
-          <tr>
-            <td>Kalman R</td>
-            <td><span id="smKalR" class="editable" data-param="smKalR" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0.01" data-max="100">Loading...</span></td>
-            <td>0.01-100</td>
-            <td>Measurement noise. Higher = smoother. Default: 1.0</td>
-          </tr>
-          <tr>
-            <td>MIN_SMOOTH_AZ_SPEED</td>
-            <td><span id="smMinAzSpd" class="editable" data-param="smMinAzSpd" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="0" data-max="255">Loading...</span></td>
-            <td>0-255</td>
-            <td>Min PWM for smooth AZ. Higher = slower. Default: 220</td>
-          </tr>
-          <tr>
-            <td>MIN_SMOOTH_EL_SPEED</td>
-            <td><span id="smMinElSpd" class="editable" data-param="smMinElSpd" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="0" data-max="255">Loading...</span></td>
-            <td>0-255</td>
-            <td>Min PWM for smooth EL. Higher = slower. Default: 220</td>
-          </tr>
-          <tr><td colspan="4" class="table-group-header">Other</td></tr>
-          <tr>
-            <td>Direction Lock</td>
-            <td><span id="directionLockSetting" class="editable" data-type="toggle" data-on-url="/directionLockOn" data-off-url="/directionLockOff">Loading...</span></td>
-            <td>-</td>
-            <td>Lock motor direction during tracking. Default: ON</td>
-          </tr>
-        </table>
-
-      </div>
-  </div>
-
-  <p id="firmwareVersion" style="text-align:center;font-size:0.75em;color:#888;margin-top:1em;"></p>
-
-  <script src="/script.js"></script>
+<div class="section-box">
+<div class="image-text-container">
+<img src="Logo-Circle-Cream.png" alt="KrakenSDR Logo" class="logo">
+<h1>Discovery Dish Rotator <br/> Web Control</h1>
+</div>
+</div>
+<div class="section-box">
+<h2>Manual Azimuth/Elevation Control</h2>
+<div class="control-container az-el-container">
+<form id="az-el-form" action="/update_variable" method="POST" onsubmit="return updateVariable();">
+<label for="new_setpoint_az">Set Azimuth (-360 - 360):</label>
+<input type="decimal" id="new_setpoint_az" name="new_setpoint_az" step="0.01" value="0.00">
+<p class="error-text" id="error_message_az"></p>
+<label for="new_setpoint_el" id="elSetpointLabel">Set Elevation (0 - 90):</label>
+<input type="decimal" id="new_setpoint_el" name="new_setpoint_el" step="0.01" value="0.00">
+<p class="error-text" id="error_message_el"></p>
+<div class="button-container">
+<input type="submit" value="Submit">
+<button type="button" onclick="submitHome()">Home</button>
+<button type="button" onclick="stopMotors()" class="stop-btn" title="Stop the current move. The dish stays where it is until the next command - a connected tracker (rotctl, Stellarium or serial) will move it again.">STOP</button>
+<button type="button" id="hardStopBtn" onclick="toggleHardStop()" class="hard-stop-btn" title="Stop and block all motion - trackers, manual moves, auto-home and wind stow - until released here or the rotator restarts. Wind stow cannot protect the dish while this is on.">HARD STOP</button>
+</div>
+<div class="safe-mode-container" title="Safe mode: position commands from trackers (rotctl over WiFi, serial and Stellarium) are ignored. Moves from this page, auto-home and wind stow still work. It does not stop a move that is already under way - use STOP for that.">
+<label class="safe-mode-label" id="safeModeLabel">SAFE MODE</label>
+<label class="switch">
+<input type="checkbox" id="safeModeToggle" onchange="toggleSafeMode()">
+<span class="slider"></span>
+</label>
+</div>
+</form>
+<canvas id="skyplaneCanvas" width="350" height="350"></canvas>
+</div>
+<label>Nudge AZ:</label>
+<div class="button-container">
+<button type="button" class="nudge-btn" onclick="nudgeSetpoint('az', -10)">-10</button>
+<button type="button" class="nudge-btn" onclick="nudgeSetpoint('az', -1)">-1</button>
+<button type="button" class="nudge-btn" onclick="nudgeSetpoint('az', -0.1)">-0.1</button>
+<button type="button" class="nudge-btn" onclick="nudgeSetpoint('az', 0.1)">+0.1</button>
+<button type="button" class="nudge-btn" onclick="nudgeSetpoint('az', 1)">+1</button>
+<button type="button" class="nudge-btn" onclick="nudgeSetpoint('az', 10)">+10</button>
+</div>
+<label>Nudge EL:</label>
+<div class="button-container">
+<button type="button" class="nudge-btn" onclick="nudgeSetpoint('el', -10)">-10</button>
+<button type="button" class="nudge-btn" onclick="nudgeSetpoint('el', -1)">-1</button>
+<button type="button" class="nudge-btn" onclick="nudgeSetpoint('el', -0.1)">-0.1</button>
+<button type="button" class="nudge-btn" onclick="nudgeSetpoint('el', 0.1)">+0.1</button>
+<button type="button" class="nudge-btn" onclick="nudgeSetpoint('el', 1)">+1</button>
+<button type="button" class="nudge-btn" onclick="nudgeSetpoint('el', 10)">+10</button>
+</div>
+</div>
+<div class="section-box">
+<h2>Rotator Status</h2>
+<div class="status-grid">
+<div class="status-item"><span class="status-label">Corrected Angle AZ</span><span class="status-value"><span id="correctedAngle_az">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Corrected Angle EL</span><span class="status-value"><span id="correctedAngle_el">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Azimuth Setpoint</span><span class="status-value"><span id="setpoint_az">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Elevation Setpoint</span><span class="status-value"><span id="setpoint_el">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Azimuth Error</span><span class="status-value"><span id="error_az">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Elevation Error</span><span class="status-value"><span id="error_el">Loading...</span></span></div>
+</div>
+<div class="status-grid">
+<div class="status-item"><span class="status-label">Azimuth State</span><span class="status-value"><span id="setPointState_az">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Elevation State</span><span class="status-value"><span id="setPointState_el">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">AZ Motor Latched</span><span class="status-value"><span id="isAzMotorLatched">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">EL Motor Latched</span><span class="status-value"><span id="isElMotorLatched">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">AZ Motor Speed</span><span class="status-value"><span id="motorSpeedPctAz">Loading...</span>%</span></div>
+<div class="status-item"><span class="status-label">EL Motor Speed</span><span class="status-value"><span id="motorSpeedPctEl">Loading...</span>%</span></div>
+<div class="status-item"><span class="status-label">Tolerance AZ</span><span class="status-value"><span id="toleranceAz">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Tolerance EL</span><span class="status-value"><span id="toleranceEl">Loading...</span></span></div>
+</div>
+<div class="status-grid">
+<div class="status-item"><span class="status-label">Direction Lock</span><span class="status-value"><span id="directionLockStatus">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Smooth Tracking</span><span class="status-value"><span id="smoothTrackingActive">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Kalman AZ Vel</span><span class="status-value"><span id="kalmanAzVel">-</span></span></div>
+<div class="status-item"><span class="status-label">Kalman EL Vel</span><span class="status-value"><span id="kalmanElVel">-</span></span></div>
+</div>
+<div class="status-grid">
+<div class="status-item"><span class="status-label">Elevation Tare Angle</span><span class="status-value"><span id="el_startAngle">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Needs Unwind</span><span class="status-value"><span id="needs_unwind">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Serial Active</span><span class="status-value"><span id="serialActive">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Safe Mode</span><span class="status-value"><span id="safeModeStatus">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Hard Stop</span><span class="status-value"><span id="hardStopStatus">Loading...</span></span></div>
+</div>
+<div class="status-grid">
+<div class="status-item"><span class="status-label">AZ Sensor Hold (I2C)</span><span class="status-value"><span id="i2cErrorFlag_az">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">EL Sensor Hold (I2C)</span><span class="status-value"><span id="i2cErrorFlag_el">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Low Voltage Hold</span><span class="status-value"><span id="lowVoltageHold">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">AZ Sensor Ready</span><span class="status-value"><span id="azSensorReady">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">EL Sensor Ready</span><span class="status-value"><span id="elSensorReady">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">AZ Sensor I2C Errors</span><span class="status-value"><span id="i2cErrorCount_az">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">EL Sensor I2C Errors</span><span class="status-value"><span id="i2cErrorCount_el">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">I2C Bus Recoveries</span><span class="status-value"><span id="i2cBusRecoveries">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">AZ Sensor Address Repairs</span><span class="status-value"><span id="azAddressRepairs">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">INA219 Available</span><span class="status-value"><span id="ina219Available">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">INA219 Read Error Count</span><span class="status-value"><span id="ina219ErrorCount">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Free RAM (heap)</span><span class="status-value"><span id="freeHeap">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Lowest Free RAM</span><span class="status-value"><span id="minFreeHeap">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Largest Free Block</span><span class="status-value"><span id="maxAllocHeap">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Bad Angle Error</span><span class="status-value"><span id="badAngleFlag">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Magnet Error</span><span class="status-value"><span id="magnetFault">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Fault Tripped</span><span class="status-value"><span id="faultTripped">Loading...</span></span></div>
+</div>
+<div class="status-grid">
+<div class="status-item"><span class="status-label">Input Voltage (V)</span><span class="status-value"><span id="inputVoltage">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Current Draw (A)</span><span class="status-value"><span id="currentDraw">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Rotator Power Draw (W)</span><span class="status-value"><span id="rotatorPowerDraw">Loading...</span></span></div>
+</div>
+<div class="status-grid">
+<div class="status-item"><span class="status-label">Wind Stow Active</span><span class="status-value"><span id="windStowActive">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Wind Stow Status</span><span class="status-value"><span id="windStowStatus">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Wind Data Age</span><span class="status-value"><span id="windDataAge">Loading...</span></span></div>
+<div class="status-item"><span class="status-label">Wind Tracking Active</span><span class="status-value"><span id="windTrackingActive">Loading...</span></span></div>
+<div class="status-item status-item-wide"><span class="status-label">Wind Stow Reason</span><span class="status-value"><span id="windStowReason">Loading...</span></span></div>
+</div>
+<h3>Debug Level Control</h3>
+<p>Note that Serial Error Output must be disabled if you are using the Serial rotctl interface, or it will interfere with rotctl messages.</p>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+<th>Default</th>
+</tr>
+<tr>
+<td>Current Debug Level</td>
+<td><span id="currentDebugLevel" class="editable" data-type="select" data-param="debugLevel" data-endpoint="/setDebugLevel" data-options="0:0 - NONE,1:1 - ERROR,2:2 - WARN,3:3 - INFO,4:4 - DEBUG,5:5 - VERBOSE">Loading...</span></td>
+<td>1 (ERROR)</td>
+</tr>
+<tr>
+<td>Serial Debug Output Disabled</td>
+<td><span id="serialOutputDisabled" class="editable" data-type="toggle" data-on-label="True" data-off-label="False" data-on-url="/setSerialOutputDisabled?disabled=true" data-off-url="/setSerialOutputDisabled?disabled=false">Loading...</span></td>
+<td>False</td>
+</tr>
+</table>
+<div class="error-messages-section">
+<h3>System Messages</h3>
+<div class="error-messages-container">
+<button id="pauseScrollBtn" onclick="toggleLogScrollPause()">Pause</button>
+<button id="clearErrorsBtn" onclick="clearErrorMessages()">Clear Messages</button>
+<button id="downloadLogsBtn" onclick="downloadLogs()">Download Logs</button>
+<textarea id="errorMessages" readonly placeholder="No system messages..."></textarea>
+</div>
+</div>
+</div>
+<div class="section-box">
+<h2>Web Connection Setup</h2>
+<p>Click a value to edit. Changing these will restart the device.</p>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+<th>Default</th>
+</tr>
+<tr>
+<td>Hostname</td>
+<td><span id="hostname" class="editable" data-param="hostname" data-endpoint="/setHostname" data-confirm="Changing the hostname will restart the device. Continue?">Loading...</span></td>
+<td>discoverydrive</td>
+</tr>
+<tr>
+<td>HTTP Port</td>
+<td><span id="http_port" class="editable" data-param="http_port" data-endpoint="/setPorts" data-input-type="int" data-min="1" data-max="65535" data-confirm="Changing the port will restart the device. Continue?">Loading...</span></td>
+<td>80</td>
+</tr>
+<tr>
+<td>Rotctl Port</td>
+<td><span id="rotctl_port" class="editable" data-param="rotctl_port" data-endpoint="/setPorts" data-input-type="int" data-min="1" data-max="65535" data-confirm="Changing the port will restart the device. Continue?">Loading...</span></td>
+<td>4533</td>
+</tr>
+</table>
+</div>
+<div class="section-box">
+<h2>WiFi Setup</h2>
+<form action='/setWiFi' method='POST'>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+</tr>
+<tr>
+<td>Current SSID</td>
+<td><span id="wifissid">Loading...</span></td>
+</tr>
+<tr>
+<td>New SSID</td>
+<td><input type='text' id='ssid' name='ssid' class='table-input' placeholder='Enter SSID'></td>
+</tr>
+<tr>
+<td>New Password</td>
+<td><input type='password' id='password' name='password' class='table-input' placeholder='Enter password'></td>
+</tr>
+<tr>
+<td>Hotspot Mode</td>
+<td><select id="hotspotSelect" class="table-input" onchange="toggleHotspotMode()"><option value="off">OFF</option><option value="on">ON</option></select><input type="hidden" id="hotspotHidden" name="" value=""></td>
+</tr>
+<tr>
+<td>Channel Lock</td>
+<td><select id="wifiChanLock" name="wifi_chan_lock" class="table-input"><option value="0">Auto</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option><option value="11">11</option><option value="12">12</option><option value="13">13</option></select></td>
+</tr>
+</table>
+<input type='submit' value='Set WiFi'>
+</form>
+</div>
+<div class="section-box">
+<h2>WiFi Status</h2>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+</tr>
+<tr>
+<td>Rotator IP Address</td>
+<td><span id="ip_addr">Loading...</span> <span class="copy-icon" onclick="copyToClipboard('ip_addr', this)" title="Copy to clipboard">&#x1F4CB;</span></td>
+</tr>
+<tr>
+<td>Rotctl Client IP</td>
+<td><span id="rotctl_client_ip">Loading...</span></td>
+</tr>
+<tr>
+<td>WiFi RSSI</td>
+<td><span id="rssi">Loading...</span> <span id="signalBars" style="display:inline-flex;align-items:flex-end;vertical-align:baseline;margin-left:6px"><span class="signal"><span id="bar1" class="bar bar1"></span></span><span class="signal"><span id="bar2" class="bar bar2"></span></span><span class="signal"><span id="bar3" class="bar bar3"></span></span><span class="signal"><span id="bar4" class="bar bar4"></span></span></span></td>
+</tr>
+<tr>
+<td>WiFi BSSID (Mac Address)</td>
+<td><span id="bssid">Loading...</span></td>
+</tr>
+<tr>
+<td>WiFi Channel</td>
+<td><span id="wifi_channel">Loading...</span></td>
+</tr>
+</table>
+</div>
+<div class="section-box">
+<h2>Calibration</h2>
+<p>WARNING: Turning calibration ON has the potential to permanently break your rotator (especially elevation)!</p>
+<p>WARNING: Only activate calibration if you know what you are doing!</p>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+</tr>
+<tr>
+<td>Cal Mode</td>
+<td><span id="calMode" class="editable" data-type="toggle" data-on-url="/calon" data-off-url="/caloff">Loading...</span></td>
+</tr>
+</table>
+<div id="calMoveSection" style="display:none">
+<h3>Manual Motor Movement</h3>
+<label>AZ Move: </label>
+<p>
+<button onclick="moveAz(3000)">&lt&lt&lt</button>
+<button onclick="moveAz(600)">&lt&lt</button>
+<button onclick="moveAz(250)">&lt</button>
+<button onclick="moveAz(-250)">&gt</button>
+<button onclick="moveAz(-600)">&gt&gt</button>
+<button onclick="moveAz(-3000)">&gt&gt&gt</button>
+</p>
+<label>EL Move: </label>
+<p>
+<button onclick="moveEl(-3000)">&lt&lt&lt</button>
+<button onclick="moveEl(-600)">&lt&lt</button>
+<button onclick="moveEl(-250)">&lt</button>
+<button onclick="moveEl(250)">&gt</button>
+<button onclick="moveEl(600)">&gt&gt</button>
+<button onclick="moveEl(3000)">&gt&gt&gt</button>
+</p>
+<p>
+<button onclick="calEl()">Tare Elevation</button>
+</p>
+</div>
+<h3>Angle Offsets</h3>
+<p>Use these offsets to correct for systematic angle errors. Click a value to edit it.</p>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+</tr>
+<tr>
+<td>Azimuth Angle Offset</td>
+<td><span id="azOffset" class="editable" data-param="azOffset" data-endpoint="/setAngleOffsets" data-input-type="number" data-min="-180" data-max="180">Loading...</span>°</td>
+</tr>
+<tr>
+<td>Elevation Angle Offset</td>
+<td><span id="elOffset" class="editable" data-param="elOffset" data-endpoint="/setAngleOffsets" data-input-type="number" data-min="-5" data-max="5">Loading...</span>°</td>
+</tr>
+</table>
+</div>
+<div class="section-box">
+<h2>Motor and Movement Settings</h2>
+<p>Click any speed value to edit it directly. Max speed restrictions only apply when both motors are moving.</p>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+<th>Default</th>
+</tr>
+<tr>
+<td>Max Dual Motor Azimuth Speed</td>
+<td><span id="maxDualMotorAzSpeed" class="editable" data-param="maxDualMotorAzSpeed" data-endpoint="/setDualMotorMaxSpeed" data-input-type="int" data-min="0" data-max="100">Loading...</span>%</td>
+<td>100%</td>
+</tr>
+<tr>
+<td>Max Dual Motor Elevation Speed</td>
+<td><span id="maxDualMotorElSpeed" class="editable" data-param="maxDualMotorElSpeed" data-endpoint="/setDualMotorMaxSpeed" data-input-type="int" data-min="0" data-max="100">Loading...</span>%</td>
+<td>100%</td>
+</tr>
+<tr>
+<td>Max Single Motor Azimuth Speed</td>
+<td><span id="maxSingleMotorAzSpeed" class="editable" data-param="maxSingleMotorAzSpeed" data-endpoint="/setSingleMotorMaxSpeed" data-input-type="int" data-min="0" data-max="100">Loading...</span>%</td>
+<td>100%</td>
+</tr>
+<tr>
+<td>Max Single Motor Elevation Speed</td>
+<td><span id="maxSingleMotorElSpeed" class="editable" data-param="maxSingleMotorElSpeed" data-endpoint="/setSingleMotorMaxSpeed" data-input-type="int" data-min="0" data-max="100">Loading...</span>%</td>
+<td>100%</td>
+</tr>
+<tr>
+<td>Single Motor Mode</td>
+<td><span id="singleMotorModeText" class="editable" data-type="toggle" data-on-url="/setSingleMotorModeOn" data-off-url="/setSingleMotorModeOff">Loading...</span></td>
+<td>OFF</td>
+</tr>
+<tr>
+<td>Negative Elevation (-90 to 90)</td>
+<td><span id="extendedElEnabled" class="editable" data-type="toggle" data-on-url="/extendedElOn" data-off-url="/extendedElOff">Loading...</span></td>
+<td>OFF</td>
+</tr>
+<tr id="flipModeRow" style="display:none">
+<td>Flip Mode (0 to 180)</td>
+<td><span id="flipModeEnabled" class="editable" data-type="toggle" data-on-url="/flipModeOn" data-off-url="/flipModeOff">Loading...</span></td>
+<td>OFF</td>
+</tr>
+</table>
+<p><strong>WARNING:</strong> Negative elevation could jam your rotator if a dish or large antenna is attached.</p>
+<p><strong>Flip Mode:</strong> requires Negative Elevation. Re-expresses the elevation axis as 0&deg;&ndash;180&deg; (0=zenith, 90=horizon, 180=flipped over) so a satellite pass over zenith can be tracked without rotating azimuth 180&deg;. Enabling moves the dish to flip 0&deg; (zenith).</p>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+<th>Default</th>
+</tr>
+<tr>
+<td>Auto-Home</td>
+<td><span id="autoHomeEnabled" class="editable" data-type="toggle" data-on-url="/autoHomeOn" data-off-url="/autoHomeOff">Loading...</span></td>
+<td>OFF</td>
+</tr>
+<tr>
+<td>Auto-Home Timeout</td>
+<td><span id="autoHomeMins" class="editable" data-param="autoHomeMins" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="1" data-max="60">Loading...</span> minutes</td>
+<td>3 minutes</td>
+</tr>
+</table>
+<p>Auto-Home returns the dish to its home position after no setpoints for the configured timeout.</p>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+<th>Default</th>
+</tr>
+<tr>
+<td>Smooth Tracking</td>
+<td><span id="smoothTrackingEnabled" class="editable" data-type="toggle" data-on-url="/smoothTrackingOn" data-off-url="/smoothTrackingOff">Loading...</span></td>
+<td>OFF</td>
+</tr>
+</table>
+<p>Smooth tracking uses a Kalman filter to interpolate setpoints. Reduces output torque &mdash; only for low-torque situations (e.g. cameras).</p>
+</div>
+<div class="section-box">
+<h2>Stellarium Connection Settings</h2>
+<p>For Stellarium connections make sure that you have the "Remote Control" plugin enabled in Stellarium.</p>
+<p>Note that turning on Stellarium Polling will disable any rotctl connection.</p>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+<th>Default</th>
+</tr>
+<tr>
+<td>Stellarium Polling</td>
+<td><span id="stellariumPollingOn" class="editable" data-type="toggle" data-on-url="/stellariumOn" data-off-url="/stellariumOff">Loading...</span></td>
+<td>OFF</td>
+</tr>
+<tr>
+<td>Stellarium Server IP</td>
+<td><span id="stellariumServerIPText" class="editable" data-param="stellariumServerIP" data-endpoint="/setStellarium">Loading...</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td>Stellarium Server Port</td>
+<td><span id="stellariumServerPortText" class="editable" data-param="stellariumServerPort" data-endpoint="/setStellarium" data-input-type="int" data-min="1" data-max="65535">Loading...</span></td>
+<td>8090</td>
+</tr>
+<tr>
+<td>Stellarium Connection Active</td>
+<td><span id="stellariumConnActive">Loading...</span></td>
+<td>Disconnected</td>
+</tr>
+</table>
+</div>
+<div class="section-box">
+<h2>Weather Information & Wind Monitoring</h2>
+<p>Monitor current wind conditions and forecasts to optimize dish positioning and safety.</p>
+<p><strong>Powered by WeatherAPI.com</strong> - Requires a free API key from <a href="https://www.weatherapi.com/" target="_blank">weatherapi.com</a></p>
+<h3>Wind Safety Configuration</h3>
+<p>Click threshold values to edit them directly.</p>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+<th>Description</th>
+</tr>
+<tr>
+<td>Emergency Wind Stow</td>
+<td><span id="windSafetyEnabled" class="editable" data-type="toggle" data-on-url="/windSafetyOn" data-off-url="/windSafetyOff">Loading...</span></td>
+<td>Automatically stow dish when wind conditions are unsafe</td>
+</tr>
+<tr>
+<td>Wind-Based Home Position</td>
+<td><span id="windBasedHomeEnabled" class="editable" data-type="toggle" data-on-url="/windBasedHomeOn" data-off-url="/windBasedHomeOff">Loading...</span></td>
+<td>Set HOME position based on current wind direction</td>
+</tr>
+<tr>
+<td>Sun/Moon Compass Display</td>
+<td><span id="showSunMoon" class="editable" data-type="toggle" data-on-url="/showSunMoonOn" data-off-url="/showSunMoonOff">Loading...</span></td>
+<td>Show sun and moon positions on the compass</td>
+</tr>
+<tr>
+<td>Weather Units</td>
+<td><span id="weatherUnits" class="editable" data-type="toggle" data-on-url="/unitsImperial" data-off-url="/unitsMetric" data-on-label="Imperial" data-off-label="Metric">Loading...</span></td>
+<td>Display weather in Imperial or Metric units</td>
+</tr>
+<tr>
+<td>Wind Speed Threshold</td>
+<td><span id="windSpeedThreshold" class="editable" data-param="windSpeedThreshold" data-endpoint="/setWindThresholds" data-input-type="number" data-min="10" data-max="200" data-convert="speed">Loading...</span> <span id="unitWindSpeedThreshold">km/h</span></td>
+<td>Max sustained wind speed before emergency stow</td>
+</tr>
+<tr>
+<td>Wind Gust Threshold</td>
+<td><span id="windGustThreshold" class="editable" data-param="windGustThreshold" data-endpoint="/setWindThresholds" data-input-type="number" data-min="10" data-max="200" data-convert="speed">Loading...</span> <span id="unitWindGustThreshold">km/h</span></td>
+<td>Max wind gust before emergency stow</td>
+</tr>
+<tr>
+<td>Emergency Stow Status</td>
+<td><span id="emergencyStowActive">Loading...</span></td>
+<td>Current stow status</td>
+</tr>
+<tr>
+<td>Stow Direction</td>
+<td><span id="stowDirection">Loading...</span>°</td>
+<td>Current safe stow azimuth position</td>
+</tr>
+</table>
+<div id="windStowAlert" class="alert-box">
+<span id="windStowMessage"></span>
+</div>
+<br>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+<th>Default</th>
+</tr>
+<tr>
+<td>Weather Polling</td>
+<td><span id="weatherEnabled" class="editable" data-type="toggle" data-on-url="/weatherOn" data-off-url="/weatherOff">Loading...</span></td>
+<td>ON</td>
+</tr>
+<tr>
+<td>API Key Configured</td>
+<td><span id="weatherApiKeyConfigured">Loading...</span></td>
+<td>NO</td>
+</tr>
+<tr>
+<td>Location Configured</td>
+<td><span id="weatherLocationConfigured">Loading...</span></td>
+<td>NO</td>
+</tr>
+<tr>
+<td>Latitude</td>
+<td><span id="weatherLatitude" class="editable" data-param="latitude" data-endpoint="/setWeatherLocation" data-input-type="number" data-min="-90" data-max="90" data-pair="weatherLongitude:longitude">Loading...</span></td>
+<td>Not Set</td>
+</tr>
+<tr>
+<td>Longitude</td>
+<td><span id="weatherLongitude" class="editable" data-param="longitude" data-endpoint="/setWeatherLocation" data-input-type="number" data-min="-180" data-max="180" data-pair="weatherLatitude:latitude">Loading...</span></td>
+<td>Not Set</td>
+</tr>
+<tr>
+<td>Data Valid</td>
+<td><span id="weatherDataValid">Loading...</span></td>
+<td>NO</td>
+</tr>
+<tr>
+<td>Last Update</td>
+<td><span id="weatherLastUpdate">Loading...</span></td>
+<td>From WeatherAPI</td>
+</tr>
+</table>
+<h3>Configuration</h3>
+<form action='/setWeatherApiKey' method='POST'>
+<label for='weatherApiKey'>WeatherAPI.com API Key:</label>
+<input type='text' id='weatherApiKey' name='weatherApiKey' placeholder='Enter your API key from weatherapi.com' maxlength='64'>
+<input type='submit' value='Set API Key'>
+</form>
+<button type="button" onclick="forceWeatherUpdate()">Force Update</button>
+<h3>Current Weather Conditions</h3>
+<table>
+<tr>
+<th>Measurement</th>
+<th>Value</th>
+<th>Unit</th>
+</tr>
+<tr>
+<td>Condition</td>
+<td><span id="currentConditionText">N/A</span></td>
+<td></td>
+</tr>
+<tr>
+<td>Temperature</td>
+<td><span id="currentTempC">N/A</span></td>
+<td><span id="unitCurrentTemp">&deg;C</span></td>
+</tr>
+<tr>
+<td>Humidity</td>
+<td><span id="currentHumidity">N/A</span></td>
+<td>%</td>
+</tr>
+<tr>
+<td>Precipitation</td>
+<td><span id="currentPrecipMm">N/A</span></td>
+<td><span id="unitCurrentPrecip">mm</span></td>
+</tr>
+<tr>
+<td>Wind Speed</td>
+<td><span id="currentWindSpeed">N/A</span></td>
+<td><span id="unitCurrentWindSpeed">km/h</span></td>
+</tr>
+<tr>
+<td>Wind Direction</td>
+<td><span id="currentWindDirection">N/A</span></td>
+<td>degrees</td>
+</tr>
+<tr>
+<td>Wind Gusts</td>
+<td><span id="currentWindGust">N/A</span></td>
+<td><span id="unitCurrentWindGust">km/h</span></td>
+</tr>
+<tr>
+<td>Lightning/Storm</td>
+<td><span id="currentIsThunderstorm">N/A</span></td>
+<td></td>
+</tr>
+<tr>
+<td>Observation Time</td>
+<td><span id="currentWeatherTime">N/A</span></td>
+<td>Local</td>
+</tr>
+</table>
+<h3>Weather Forecast (Next 3 Hours)</h3>
+<div class="table-scroll-container">
+<table>
+<tr>
+<th>Hour</th>
+<th>Time</th>
+<th>Condition</th>
+<th><span id="unitForecastTemp">Temp (&deg;C)</span></th>
+<th><span id="unitForecastWind">Wind (km/h)</span></th>
+<th>Dir (&deg;)</th>
+<th><span id="unitForecastGust">Gust (km/h)</span></th>
+<th><span id="unitForecastPrecip">Precip (mm)</span></th>
+<th><span id="unitForecastSnow">Snow (cm)</span></th>
+<th>Humidity (%)</th>
+<th>Storm</th>
+</tr>
+<tr>
+<td>+1</td>
+<td><span id="forecastTime0">N/A</span></td>
+<td><span id="forecastCondition0">N/A</span></td>
+<td><span id="forecastTemp0">N/A</span></td>
+<td><span id="forecastWindSpeed0">N/A</span></td>
+<td><span id="forecastWindDirection0">N/A</span></td>
+<td><span id="forecastWindGust0">N/A</span></td>
+<td><span id="forecastPrecip0">N/A</span></td>
+<td><span id="forecastSnow0">N/A</span></td>
+<td><span id="forecastHumidity0">N/A</span></td>
+<td><span id="forecastStorm0">N/A</span></td>
+</tr>
+<tr>
+<td>+2</td>
+<td><span id="forecastTime1">N/A</span></td>
+<td><span id="forecastCondition1">N/A</span></td>
+<td><span id="forecastTemp1">N/A</span></td>
+<td><span id="forecastWindSpeed1">N/A</span></td>
+<td><span id="forecastWindDirection1">N/A</span></td>
+<td><span id="forecastWindGust1">N/A</span></td>
+<td><span id="forecastPrecip1">N/A</span></td>
+<td><span id="forecastSnow1">N/A</span></td>
+<td><span id="forecastHumidity1">N/A</span></td>
+<td><span id="forecastStorm1">N/A</span></td>
+</tr>
+<tr>
+<td>+3</td>
+<td><span id="forecastTime2">N/A</span></td>
+<td><span id="forecastCondition2">N/A</span></td>
+<td><span id="forecastTemp2">N/A</span></td>
+<td><span id="forecastWindSpeed2">N/A</span></td>
+<td><span id="forecastWindDirection2">N/A</span></td>
+<td><span id="forecastWindGust2">N/A</span></td>
+<td><span id="forecastPrecip2">N/A</span></td>
+<td><span id="forecastSnow2">N/A</span></td>
+<td><span id="forecastHumidity2">N/A</span></td>
+<td><span id="forecastStorm2">N/A</span></td>
+</tr>
+</table>
+</div>
+<h3>Sun & Moon Position</h3>
+<table>
+<tr>
+<th>Body</th>
+<th>Azimuth</th>
+<th>Elevation</th>
+<th>Status</th>
+</tr>
+<tr>
+<td>Sun</td>
+<td><span id="sunAzimuth">N/A</span></td>
+<td><span id="sunElevation">N/A</span></td>
+<td><span id="sunStatus">N/A</span></td>
+</tr>
+<tr>
+<td>Moon</td>
+<td><span id="moonAzimuth">N/A</span></td>
+<td><span id="moonElevation">N/A</span></td>
+<td><span id="moonStatus">N/A</span></td>
+</tr>
+</table>
+<div id="weatherErrorDiv" class="alert-box">
+<span id="weatherError"></span>
+</div>
+<p><strong>Note:</strong> Get your free API key from <a href="https://www.weatherapi.com/signup.aspx" target="_blank">WeatherAPI.com</a>. Free tier includes 1 million calls per month.</p>
+</div>
+<div class="section-box">
+<h2>ESP32 Control Panel & Security</h2>
+<p>Set username and password to blank to disable login. The only way to reset a forgotten password is via serial command "RESET_WEB_PW".</p>
+<form action='/setPassword' method='POST'>
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+</tr>
+<tr>
+<td>Password Active</td>
+<td><span id="passwordStatus">Loading...</span></td>
+</tr>
+<tr>
+<td>Current Username</td>
+<td><span id="loginUserDisplay">Loading...</span></td>
+</tr>
+<tr>
+<td>New Username</td>
+<td><input type='text' id='loginUser' name='loginUser' class='table-input' placeholder='Enter username'></td>
+</tr>
+<tr>
+<td>New Password</td>
+<td><input type='password' id='loginPassword' name='loginPassword' class='table-input' placeholder='Enter password'></td>
+</tr>
+</table>
+<input type='submit' value='Set Credentials'>
+</form>
+<button type="button" onclick="confirmRestartESP32()" class="danger-btn">Restart ESP32</button>
+<button type="button" onclick="confirmResetNeedsUnwind()" class="danger-btn">Reset Needs Unwind</button>
+<button type="button" onclick="confirmResetEEPROM()" class="danger-btn">Reset EEPROM</button>
+</div>
+<div class="section-box">
+<h2>Firmware & Web Assets Update</h2>
+<p>Update firmware (.bin files) and web interface files separately</p>
+<p><strong>Supported files:</strong> .bin (firmware), .html, .css, .js, .png, .jpg, .jpeg</p>
+<p><strong>Maximum file size:</strong> 3MB per upload</p>
+<form action="/ota" method="GET">
+<button type="submit">Go to OTA Update Page</button>
+</form>
+<p><strong>Warning:</strong> Firmware updates will restart the device. Web file updates take effect immediately.</p>
+</div>
+<div class="section-box">
+<h2>Advanced Motor Parameters</h2>
+<p><strong>WARNING:</strong> Only modify these parameters if you understand their impact on motor control behavior.</p>
+<p>Click any value to edit it directly.</p>
+<label>Show Advanced Parameters:</label>
+<p>
+<label class="switch">
+<input type="checkbox" id="showAdvanced" onchange="toggleAdvancedParams()">
+<span class="slider"></span>
+</label>
+</p>
+<div id="advancedParamsSection" style="display:none">
+<table>
+<tr>
+<th>Parameter</th>
+<th>Value</th>
+<th>Range</th>
+<th>Description</th>
+</tr>
+<tr><td colspan="4" class="table-group-header">PID Control &mdash; Elevation</td></tr>
+<tr>
+<td>P_el (P-Gain)</td>
+<td><span id="P_el" class="editable" data-param="P_el" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="0" data-max="1000">Loading...</span></td>
+<td>0-1000</td>
+<td>Proportional gain. Default: 100</td>
+</tr>
+<tr>
+<td>I_el (I-Gain)</td>
+<td><span id="I_el" class="editable" data-param="I_el" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0" data-max="1000">Loading...</span></td>
+<td>0-1000</td>
+<td>Integral gain. Default: 0</td>
+</tr>
+<tr>
+<td>D_el (D-Gain)</td>
+<td><span id="D_el" class="editable" data-param="D_el" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0" data-max="1000">Loading...</span></td>
+<td>0-1000</td>
+<td>Derivative gain. Default: 0</td>
+</tr>
+<tr><td colspan="4" class="table-group-header">PID Control &mdash; Azimuth</td></tr>
+<tr>
+<td>P_az (P-Gain)</td>
+<td><span id="P_az" class="editable" data-param="P_az" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="0" data-max="1000">Loading...</span></td>
+<td>0-1000</td>
+<td>Proportional gain. Default: 50</td>
+</tr>
+<tr>
+<td>I_az (I-Gain)</td>
+<td><span id="I_az" class="editable" data-param="I_az" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0" data-max="1000">Loading...</span></td>
+<td>0-1000</td>
+<td>Integral gain. Default: 2</td>
+</tr>
+<tr>
+<td>D_az (D-Gain)</td>
+<td><span id="D_az" class="editable" data-param="D_az" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0" data-max="1000">Loading...</span></td>
+<td>0-1000</td>
+<td>Derivative gain. Default: 35</td>
+</tr>
+<tr><td colspan="4" class="table-group-header">Motor Speeds & Tolerances</td></tr>
+<tr>
+<td>MIN_EL_SPEED</td>
+<td><span id="MIN_EL_SPEED" class="editable" data-param="MIN_EL_SPEED" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="0" data-max="255">Loading...</span></td>
+<td>0-255</td>
+<td>Min PWM for elevation motor. Lower = faster. Default: 50</td>
+</tr>
+<tr>
+<td>MIN_AZ_SPEED</td>
+<td><span id="MIN_AZ_SPEED" class="editable" data-param="MIN_AZ_SPEED" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="0" data-max="255">Loading...</span></td>
+<td>0-255</td>
+<td>Min PWM for azimuth motor. Lower = faster. Default: 100</td>
+</tr>
+<tr>
+<td>MIN_AZ_TOLERANCE</td>
+<td><span id="MIN_AZ_TOLERANCE" class="editable" data-param="MIN_AZ_TOLERANCE" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0.01" data-max="10">Loading...</span>°</td>
+<td>0.01-10.0</td>
+<td>Initial azimuth tolerance. Default: 0.1°</td>
+</tr>
+<tr>
+<td>MIN_EL_TOLERANCE</td>
+<td><span id="MIN_EL_TOLERANCE" class="editable" data-param="MIN_EL_TOLERANCE" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0.01" data-max="10">Loading...</span>°</td>
+<td>0.01-10.0</td>
+<td>Initial elevation tolerance. Default: 0.1°</td>
+</tr>
+<tr><td colspan="4" class="table-group-header">Safety Thresholds</td></tr>
+<tr>
+<td>MAX_FAULT_POWER_AZ</td>
+<td><span id="MAX_FAULT_POWER_AZ" class="editable" data-param="MAX_FAULT_POWER_AZ" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="1" data-max="25">Loading...</span>W</td>
+<td>1-25</td>
+<td>Max AZ power before fault. Default: 8W</td>
+</tr>
+<tr>
+<td>MAX_FAULT_POWER_EL</td>
+<td><span id="MAX_FAULT_POWER_EL" class="editable" data-param="MAX_FAULT_POWER_EL" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="1" data-max="25">Loading...</span>W</td>
+<td>1-25</td>
+<td>Max EL power before fault. Default: 7W</td>
+</tr>
+<tr>
+<td>MAX_FAULT_POWER_TOTAL</td>
+<td><span id="MAX_FAULT_POWER_TOTAL" class="editable" data-param="MAX_FAULT_POWER_TOTAL" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="1" data-max="25">Loading...</span>W</td>
+<td>1-25</td>
+<td>Max total power (both motors). Default: 10W</td>
+</tr>
+<tr>
+<td>MIN_VOLTAGE_THRESHOLD</td>
+<td><span id="MIN_VOLTAGE_THRESHOLD" class="editable" data-param="MIN_VOLTAGE_THRESHOLD" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="1" data-max="20">Loading...</span>V</td>
+<td>1-20</td>
+<td>Min voltage before fault. Default: 6V</td>
+</tr>
+<tr><td colspan="4" class="table-group-header">Smooth Tracking (Kalman Filter)</td></tr>
+<tr>
+<td>Kalman Q</td>
+<td><span id="smKalQ" class="editable" data-param="smKalQ" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0.01" data-max="100">Loading...</span></td>
+<td>0.01-100</td>
+<td>Process noise. Higher = faster tracking. Default: 1.0</td>
+</tr>
+<tr>
+<td>Kalman R</td>
+<td><span id="smKalR" class="editable" data-param="smKalR" data-endpoint="/setAdvancedParams" data-input-type="number" data-min="0.01" data-max="100">Loading...</span></td>
+<td>0.01-100</td>
+<td>Measurement noise. Higher = smoother. Default: 1.0</td>
+</tr>
+<tr>
+<td>MIN_SMOOTH_AZ_SPEED</td>
+<td><span id="smMinAzSpd" class="editable" data-param="smMinAzSpd" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="0" data-max="255">Loading...</span></td>
+<td>0-255</td>
+<td>Min PWM for smooth AZ. Higher = slower. Default: 220</td>
+</tr>
+<tr>
+<td>MIN_SMOOTH_EL_SPEED</td>
+<td><span id="smMinElSpd" class="editable" data-param="smMinElSpd" data-endpoint="/setAdvancedParams" data-input-type="int" data-min="0" data-max="255">Loading...</span></td>
+<td>0-255</td>
+<td>Min PWM for smooth EL. Higher = slower. Default: 220</td>
+</tr>
+<tr><td colspan="4" class="table-group-header">Other</td></tr>
+<tr>
+<td>Direction Lock</td>
+<td><span id="directionLockSetting" class="editable" data-type="toggle" data-on-url="/directionLockOn" data-off-url="/directionLockOff">Loading...</span></td>
+<td>-</td>
+<td>Lock motor direction during tracking. Default: ON</td>
+</tr>
+</table>
+</div>
+</div>
+<p id="firmwareVersion" style="text-align:center;font-size:0.75em;color:#888;margin-top:1em;"></p>
+<script src="/script.js"></script>
 </body>
 </html>
