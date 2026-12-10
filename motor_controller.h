@@ -224,6 +224,16 @@ public:
     }
     // Live packed value (any task; AZ_WRAP_UNKNOWN while the side is not known)
     int getAzWrapPacked() const { return _azWrapLive.load(); }
+    // Packed value last saved under "az_wrap" (any task; AZ_WRAP_UNKNOWN while nothing is saved)
+    int getAzWrapSavedPacked() const { return _azWrapSaved.load(); }
+    // Display text for a packed value ("1 high", "0 low"), shared by the status
+    // JSON and serial STATUS: "not saved" for an unknown/invalid value
+    static String azWrapText(int packed) {
+        int count = 0;
+        int side = 0;
+        if (!decodeAzWrap(packed, count, side)) return String("not saved");
+        return String(count) + (side ? " high" : " low");
+    }
 
     // Safe mode — blocks external sources (rotctl, serial, stellarium) but not web UI
     std::atomic<bool> safeMode{false};
@@ -572,11 +582,12 @@ private:
     float _el_startAngle = 0;
 
     // Cable-wrap tracking and saving: control task only (begin() before the tasks start),
-    // except _azWrapLive, which other tasks read through getAzWrapPacked()
+    // except _azWrapLive and _azWrapSaved, which other tasks read through
+    // getAzWrapPacked() / getAzWrapSavedPacked()
     std::atomic<int> _azWrapLive{AZ_WRAP_UNKNOWN};  // packed count + side, updated with needs_unwind
     int8_t _azSide = -1;                  // 0 = low, 1 = high, -1 = not known yet
     bool _azWrapFirstTrack = true;        // the next calcIfNeedsUnwind() call is the first after boot
-    int _azWrapSaved = AZ_WRAP_UNKNOWN;   // packed value last saved under "az_wrap" (none yet: AZ_WRAP_UNKNOWN)
+    std::atomic<int> _azWrapSaved{AZ_WRAP_UNKNOWN};  // packed value last saved under "az_wrap" (none yet: AZ_WRAP_UNKNOWN)
     int _azWrapSavedCount = 0;            // its count (at boot: the restored count)
     bool _azWrapSaveFailed = false;
     unsigned long _azWrapSaveFailMs = 0;

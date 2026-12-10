@@ -3615,8 +3615,9 @@ void MotorSensorController::handleOscillationDetection() {
     // and calcIfNeedsUnwind() counts the nearer boundary).
     bool countSaved = false;
     int live = _azWrapLive.load();
+    int saved = _azWrapSaved.load();
     unsigned long nowMs = millis();
-    if (live != AZ_WRAP_UNKNOWN && live != _azWrapSaved && !calMode &&
+    if (live != AZ_WRAP_UNKNOWN && live != saved && !calMode &&
         !(_azWrapSaveFailed && nowMs - _azWrapSaveFailMs < AZ_WRAP_SAVE_RETRY_MS)) {
         float a = getCorrectedAngleAz();
         bool pastBoundary = isfinite(a) &&
@@ -3625,7 +3626,7 @@ void MotorSensorController::handleOscillationDetection() {
         int count = 0;
         int side = 0;
         decodeAzWrap(live, count, side);
-        if (_azWrapSaved == AZ_WRAP_UNKNOWN || pastBoundary) {
+        if (saved == AZ_WRAP_UNKNOWN || pastBoundary) {
             if (_preferences.putInt("az_wrap", live) == 0) {
                 _azWrapSaveFailed = true;
                 _azWrapSaveFailMs = nowMs;
@@ -3634,12 +3635,11 @@ void MotorSensorController::handleOscillationDetection() {
             } else {
                 _azWrapSaveFailed = false;
                 _azWrapSaved = live;
+                // Every save (count change, or side only: passed 0/360 or side taken from the first reading)
+                _logger.info("Cable wrap: saved count " + String(count) + ", side " + String(side ? "high" : "low"));
                 if (count != _azWrapSavedCount) {
                     _azWrapSavedCount = count;
                     countSaved = true;
-                } else {
-                    // Side only (passed 0/360, or the side taken from the first reading)
-                    _logger.debug("Cable wrap: saved side " + String(side ? "high" : "low") + ", count " + String(count));
                 }
             }
         }
@@ -3647,8 +3647,6 @@ void MotorSensorController::handleOscillationDetection() {
 
     // Oscillation detection: on every saved count change
     if (countSaved) {
-        _logger.warn("THIS SHOULD NOT BE RUNNING CONSTANTLY OR THE EEPROM COULD CORRUPT");
-
         // Start or continue oscillation detection
         if (!_oscillationTimerActive) {
             _oscillationTimerStart = millis();
@@ -3675,9 +3673,9 @@ void MotorSensorController::handleOscillationDetection() {
 
     // Reset timer after 60 seconds
     if (_oscillationTimerActive && (millis() - _oscillationTimerStart >= 60000)) {
+        _logger.info("Oscillation detection timer expired, count was: " + String(_oscillationCount));
         _oscillationTimerActive = false;
         _oscillationCount = 0;
-        _logger.info("Oscillation detection timer expired, count was: " + String(_oscillationCount));
     }
 }
 

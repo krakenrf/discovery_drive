@@ -927,6 +927,7 @@ void WebServerManager::setupAPIRoutes() {
         doc["error_el"] = r2((float)msc.getErrorEl() * (flipMode ? -1.0f : 1.0f));
         doc["el_startAngle"] = r2(msc.getElStartAngle());
         doc["needs_unwind"] = msc.needs_unwind.load();
+        doc["azWrapSaved"] = MotorSensorController::azWrapText(msc.getAzWrapSavedPacked());
 
         // Status flags
         doc["i2cErrorFlag_az"] = (int)msc.i2cErrorFlag_az.load();
