@@ -337,6 +337,10 @@ public:
     std::atomic<int> max_dual_motor_el_speed = MAX_EL_SPEED;
     std::atomic<int> max_single_motor_az_speed = 0;
     std::atomic<int> max_single_motor_el_speed = 0;
+    // Max speed limits are PWM values within [0, the axis' MIN speed] (0 = full
+    // speed). Set in percent (0..100) through here only: false, and nothing
+    // changed, for a value that is not finite or out of range. Saves to NVS.
+    bool setMaxSpeedPercent(bool dualMotor, bool azimuth, float percent);
 
 private:
     // Dependencies
@@ -851,6 +855,13 @@ private:
     float computeElError(float target_angle, float current_angle) const;
     float correctAngle(float startAngle, float inputAngle);
     void calcIfNeedsUnwind(float correctedAngle_az);
+
+    // Max speed limit selection: the atomic, its NVS key and a log name
+    std::atomic<int>& maxSpeedLimit(bool dualMotor, bool azimuth);
+    static const char* maxSpeedKey(bool dualMotor, bool azimuth);
+    static const char* maxSpeedName(bool dualMotor, bool azimuth);
+    // Upper bound for an axis' max speed limits: its MIN speed PWM, within 0..255
+    int maxSpeedCeiling(bool azimuth) const;
 
     // Sensor interface methods
     float readFilteredAngle(int i2c_addr, AxisState& axis);

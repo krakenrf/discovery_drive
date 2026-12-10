@@ -569,42 +569,35 @@ void WebServerManager::setupConfigurationRoutes() {
         }
     });
 
-    server->on("/setDualMotorMaxSpeed", HTTP_POST, [this]() {
-        if (server->hasArg("maxDualMotorAzSpeed")) {
-            String azSpeedValue = server->arg("maxDualMotorAzSpeed");
-            if (azSpeedValue.length() > 0) {
-                msc.max_dual_motor_az_speed = msc.convertPercentageToSpeed(azSpeedValue.toFloat(), msc.MIN_AZ_SPEED);
-                preferences.putInt("maxDMAzSpeed", msc.max_dual_motor_az_speed);
+    // Max speed limits in percent (0..100), set through setMaxSpeedPercent(). Every
+    // argument that is present and not empty is checked first: one bad value
+    // refuses the request (400) and applies none.
+    auto setMaxSpeeds = [this](bool dualMotor, const char* azArg, const char* elArg) {
+        const char* args[2] = { azArg, elArg };
+        bool present[2] = { false, false };
+        float percent[2] = { 0.0f, 0.0f };
+        for (int i = 0; i < 2; i++) {
+            if (!server->hasArg(args[i])) continue;
+            String value = server->arg(args[i]);
+            if (value.length() == 0) continue;
+            if (!parseFloat(value, percent[i]) || percent[i] < 0.0f || percent[i] > 100.0f) {
+                server->send(400, "text/plain", "Max speed must be a number from 0 to 100 (percent)");
+                return;
             }
+            present[i] = true;
         }
-
-        if (server->hasArg("maxDualMotorElSpeed")) {
-            String elSpeedValue = server->arg("maxDualMotorElSpeed");
-            if (elSpeedValue.length() > 0) {
-                msc.max_dual_motor_el_speed = msc.convertPercentageToSpeed(elSpeedValue.toFloat(), msc.MIN_EL_SPEED);
-                preferences.putInt("maxDMElSpeed", msc.max_dual_motor_el_speed);
-            }
+        for (int i = 0; i < 2; i++) {
+            if (present[i]) msc.setMaxSpeedPercent(dualMotor, i == 0, percent[i]);
         }
         server->send(204);
+    };
+
+    server->on("/setDualMotorMaxSpeed", HTTP_POST, [setMaxSpeeds]() {
+        setMaxSpeeds(true, "maxDualMotorAzSpeed", "maxDualMotorElSpeed");
     });
 
-    server->on("/setSingleMotorMaxSpeed", HTTP_POST, [this]() {
-        if (server->hasArg("maxSingleMotorAzSpeed")) {
-            String azSpeedValue = server->arg("maxSingleMotorAzSpeed");
-            if (azSpeedValue.length() > 0) {
-                msc.max_single_motor_az_speed = msc.convertPercentageToSpeed(azSpeedValue.toFloat(), msc.MIN_AZ_SPEED);
-                preferences.putInt("maxSMAzSpeed", msc.max_single_motor_az_speed);
-            }
-        }
-
-        if (server->hasArg("maxSingleMotorElSpeed")) {
-            String elSpeedValue = server->arg("maxSingleMotorElSpeed");
-            if (elSpeedValue.length() > 0) {
-                msc.max_single_motor_el_speed = msc.convertPercentageToSpeed(elSpeedValue.toFloat(), msc.MIN_EL_SPEED);
-                preferences.putInt("maxSMElSpeed", msc.max_single_motor_el_speed);
-            }
-        }
-        server->send(204);
+    server->on("/setSingleMotorMaxSpeed", HTTP_POST, [setMaxSpeeds]() {
+        setMaxSpeeds(false, "maxSingleMotorAzSpeed", "maxSingleMotorElSpeed");
     });
 
     server->on("/setStellarium", HTTP_POST, [this]() {

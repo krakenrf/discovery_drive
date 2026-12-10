@@ -123,6 +123,22 @@ void MotorSensorController::begin() {
     max_dual_motor_el_speed = _preferences.getInt("maxDMElSpeed", MAX_EL_SPEED);
     max_single_motor_az_speed = _preferences.getInt("maxSMAzSpeed", 0);
     max_single_motor_el_speed = _preferences.getInt("maxSMElSpeed", 0);
+    // Each limit is a PWM value within [0, the axis' MIN speed]: correct and re-save
+    // a saved value outside that range
+    for (int i = 0; i < 4; i++) {
+        bool dualMotor = (i < 2);
+        bool azimuth = (i % 2 == 0);
+        std::atomic<int>& limit = maxSpeedLimit(dualMotor, azimuth);
+        int saved = limit.load();
+        int ceiling = maxSpeedCeiling(azimuth);
+        int fixed = constrain(saved, 0, ceiling);
+        if (fixed != saved) {
+            limit = fixed;
+            _preferences.putInt(maxSpeedKey(dualMotor, azimuth), fixed);
+            _logger.warn(String(maxSpeedName(dualMotor, azimuth)) + " max speed: saved PWM " + String(saved) +
+                         " outside [0, " + String(ceiling) + "] - corrected to " + String(fixed));
+        }
+    }
     singleMotorMode = _preferences.getBool("singleMotorMode", false);
 
     // Check magnet presence for both sensors
@@ -1881,9 +1897,13 @@ MotorSensorController::DirectionResult MotorSensorController::resolveDirection(
 
 MotorSensorController::SpeedResult MotorSensorController::calculateTargetSpeed(
         const AxisConfig& cfg, AxisState& axis, double error, int minSpeed) {
+    // Safety net only (the limits are checked where set and at boot): PWM is 0..255
+    int maxAdjustedSpeed = constrain(axis.maxAdjustedSpeed, 0, 255);
+
     // P-controller: map error magnitude to PWM speed
-    int targetSpeed = minSpeed - constrain(abs(error), axis.maxAdjustedSpeed, minSpeed);
-    targetSpeed = max(targetSpeed, axis.maxAdjustedSpeed);
+    int targetSpeed = minSpeed - constrain(abs(error), maxAdjustedSpeed, minSpeed);
+    targetSpeed = max(targetSpeed, maxAdjustedSpeed);
+    targetSpeed = constrain(targetSpeed, 0, 255);
 
     return { targetSpeed, false };
 }
@@ -3189,14 +3209,18 @@ void MotorSensorController::setDAz(float value) {
 void MotorSensorController::setMinElSpeed(int value) {
     if (value >= 0 && value <= 255) {
         int oldMin = MIN_EL_SPEED.load();
-        float dualElPct = convertSpeedToPercentage((float)max_dual_motor_el_speed, oldMin);
-        float singleElPct = convertSpeedToPercentage((float)max_single_motor_el_speed, oldMin);
+        // Old minimum 0: every limit was PWM 0 = full speed (100 %), which
+        // convertSpeedToPercentage() would report as 0 %
+        float dualElPct = (oldMin == 0) ? 100.0f : convertSpeedToPercentage((float)max_dual_motor_el_speed, oldMin);
+        float singleElPct = (oldMin == 0) ? 100.0f : convertSpeedToPercentage((float)max_single_motor_el_speed, oldMin);
 
         MIN_EL_SPEED = value;
         _preferences.putInt("MIN_EL_SPEED", value);
 
-        max_dual_motor_el_speed = convertPercentageToSpeed(dualElPct, value);
-        max_single_motor_el_speed = convertPercentageToSpeed(singleElPct, value);
+        int dualEl = convertPercentageToSpeed(dualElPct, value);
+        int singleEl = convertPercentageToSpeed(singleElPct, value);
+        max_dual_motor_el_speed = constrain(dualEl, 0, value);
+        max_single_motor_el_speed = constrain(singleEl, 0, value);
         _preferences.putInt("maxDMElSpeed", max_dual_motor_el_speed);
         _preferences.putInt("maxSMElSpeed", max_single_motor_el_speed);
 
@@ -3207,14 +3231,18 @@ void MotorSensorController::setMinElSpeed(int value) {
 void MotorSensorController::setMinAzSpeed(int value) {
     if (value >= 0 && value <= 255) {
         int oldMin = MIN_AZ_SPEED.load();
-        float dualAzPct = convertSpeedToPercentage((float)max_dual_motor_az_speed, oldMin);
-        float singleAzPct = convertSpeedToPercentage((float)max_single_motor_az_speed, oldMin);
+        // Old minimum 0: every limit was PWM 0 = full speed (100 %), which
+        // convertSpeedToPercentage() would report as 0 %
+        float dualAzPct = (oldMin == 0) ? 100.0f : convertSpeedToPercentage((float)max_dual_motor_az_speed, oldMin);
+        float singleAzPct = (oldMin == 0) ? 100.0f : convertSpeedToPercentage((float)max_single_motor_az_speed, oldMin);
 
         MIN_AZ_SPEED = value;
         _preferences.putInt("MIN_AZ_SPEED", value);
 
-        max_dual_motor_az_speed = convertPercentageToSpeed(dualAzPct, value);
-        max_single_motor_az_speed = convertPercentageToSpeed(singleAzPct, value);
+        int dualAz = convertPercentageToSpeed(dualAzPct, value);
+        int singleAz = convertPercentageToSpeed(singleAzPct, value);
+        max_dual_motor_az_speed = constrain(dualAz, 0, value);
+        max_single_motor_az_speed = constrain(singleAz, 0, value);
         _preferences.putInt("maxDMAzSpeed", max_dual_motor_az_speed);
         _preferences.putInt("maxSMAzSpeed", max_single_motor_az_speed);
 
@@ -3823,6 +3851,38 @@ void MotorSensorController::cancelCalJog() {
     } else {
         _logger.warn("STOP: calibration state busy - a running jog was not cancelled");
     }
+}
+
+bool MotorSensorController::setMaxSpeedPercent(bool dualMotor, bool azimuth, float percent) {
+    if (!isfinite(percent) || percent < 0.0f || percent > 100.0f) return false;
+    int ceiling = maxSpeedCeiling(azimuth);
+    int speed = convertPercentageToSpeed(percent, ceiling);
+    speed = constrain(speed, 0, ceiling);
+    maxSpeedLimit(dualMotor, azimuth) = speed;
+    _preferences.putInt(maxSpeedKey(dualMotor, azimuth), speed);
+    _logger.info(String(maxSpeedName(dualMotor, azimuth)) + " max speed set to " + String(percent, 1) +
+                 "% (PWM " + String(speed) + ")");
+    return true;
+}
+
+std::atomic<int>& MotorSensorController::maxSpeedLimit(bool dualMotor, bool azimuth) {
+    if (dualMotor) return azimuth ? max_dual_motor_az_speed : max_dual_motor_el_speed;
+    return azimuth ? max_single_motor_az_speed : max_single_motor_el_speed;
+}
+
+const char* MotorSensorController::maxSpeedKey(bool dualMotor, bool azimuth) {
+    if (dualMotor) return azimuth ? "maxDMAzSpeed" : "maxDMElSpeed";
+    return azimuth ? "maxSMAzSpeed" : "maxSMElSpeed";
+}
+
+const char* MotorSensorController::maxSpeedName(bool dualMotor, bool azimuth) {
+    if (dualMotor) return azimuth ? "Dual motor AZ" : "Dual motor EL";
+    return azimuth ? "Single motor AZ" : "Single motor EL";
+}
+
+int MotorSensorController::maxSpeedCeiling(bool azimuth) const {
+    int minSpeed = azimuth ? MIN_AZ_SPEED.load() : MIN_EL_SPEED.load();
+    return constrain(minSpeed, 0, 255);
 }
 
 int MotorSensorController::convertPercentageToSpeed(float percentage, int minSpeed) {
