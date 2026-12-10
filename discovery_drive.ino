@@ -226,10 +226,10 @@ void SafetyMonitor(void *pvParameters) {
 
   for(;;) {
     motorSensorCtrl.runSafetyLoop();
-    // Fast rate while faulted and while an over-power backoff or a wind stow is
-    // being supervised (their power/progress checks need it)
+    // Fast rate while faulted and while an over-power backoff, a wind stow or a
+    // calibration jog is being supervised (their power/progress checks need it)
     xFrequency = (motorSensorCtrl.global_fault || motorSensorCtrl.isOverPowerBackoffActive() ||
-                  motorSensorCtrl.isWindStowActive()) ?
+                  motorSensorCtrl.isWindStowActive() || motorSensorCtrl.isCalJogActive()) ?
                 pdMS_TO_TICKS(100) : pdMS_TO_TICKS(500);
     // Delay for the appropriate time
     vTaskDelayUntil(&xLastWakeTime, xFrequency);

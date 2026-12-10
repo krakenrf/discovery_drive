@@ -275,6 +275,7 @@ void MotorSensorController::runControlLoop() {
         setPWM(_pwm_pin_el, 255);
         _driveDirAz = 0;
         _driveDirEl = 0;
+        _calJogAxis = CAL_JOG_NONE;   // setHardStop() has cancelled any jog (cancelCalJog())
         resetAxisMotionState(_az, _kalmanAz, current_setpoint_az);
         resetAxisMotionState(_el, _kalmanEl, current_setpoint_el);
         angle_shortest_error_az(current_setpoint_az, getCorrectedAngleAz());
@@ -438,6 +439,10 @@ void MotorSensorController::runSafetyLoop() {
         }
     }
 
+    // Calibration jog power supervision: runs in cal mode whether or not a wind
+    // stow is flagged (a jog drives its motor either way) and whatever is latched
+    serviceCalJogPower();
+
     // Skip power and voltage checks during emergency wind stow
     if (!_windStowActive) {
         // Check power consumption (only when NOT in emergency wind stow)
@@ -466,7 +471,17 @@ void MotorSensorController::runSafetyLoop() {
             }
         }
 
-        if (_overPowerBackoff) {
+        if (calMode) {
+            // Calibration mode: no normal over-power detection (the controller's
+            // state does not describe a jog - jogs are supervised by
+            // serviceCalJogPower()), and its timer must not carry over when cal
+            // mode ends. A backoff still running ends with the fault it was heading for.
+            if (_overPowerBackoff) {
+                endOverPowerBackoff("OVER POWER: Backoff interrupted by calibration mode - fault latched");
+            }
+            _overPowerStartTime = 0;
+            _overPowerPeakW = 0.0f;
+        } else if (_overPowerBackoff) {
             // Axes are backing off before we throw the fault (supervised)
             serviceOverPowerBackoff(powerValue, powerChecksSuspended);
         } else if (overPowerFault) {
@@ -1024,12 +1039,13 @@ const char* MotorSensorController::getWindStowStatus() const {
 // the driven axis. An axis stopped only by the low-voltage hold still counts as
 // driven here, otherwise a sensor hold on the other axis would freeze the voltage
 // evaluation and the low-voltage hold could never clear. Safety task.
-bool MotorSensorController::arePowerChecksSuspended(bool& dataStale) {
+bool MotorSensorController::arePowerChecksSuspended(bool& dataStale, bool calJogDriven) {
     bool anyHold = i2cErrorFlag_az.load() || i2cErrorFlag_el.load();
     unsigned long lastHoldMs = _lastSensorHoldMs.load();
     bool holdRecent = _sensorHoldSeen.load() && (millis() - lastHoldMs < POWER_CHECK_SETTLE_MS);
-    bool azWanted = isAxisDriven(true, true);
-    bool elWanted = isAxisDriven(false, true);
+    // A calibration jog drives its motor whatever the controller state says
+    bool azWanted = calJogDriven || isAxisDriven(true, true);
+    bool elWanted = calJogDriven || isAxisDriven(false, true);
     bool busSuspect = holdRecent && (!anyHold || (!azWanted && !elWanted));
     dataStale = !ina219Manager.isDataFresh(POWER_DATA_MAX_AGE_MS);
     return busSuspect || dataStale;
@@ -3213,8 +3229,14 @@ void MotorSensorController::activateCalMode(bool on) {
             _logger.info("calMode set to true");
         } else {
             calMode = false;
-            _calRunTime = 0;  // Also clear any pending cal movement
+            // No jog survives leaving cal mode: pending or running jog cleared,
+            // both motors off (the controller takes over on the next tick)
+            _calRunTime = 0;
             _calAxis[0] = '\0';
+            _calState = 0;
+            _calJogAxis = CAL_JOG_NONE;
+            setPWM(_pwm_pin_az, 255);
+            setPWM(_pwm_pin_el, 255);
 
             // Reset motor latches and PID state so motors resume moving to setpoint
             _isAzMotorLatched = false;
@@ -3231,25 +3253,141 @@ void MotorSensorController::activateCalMode(bool on) {
             _logger.info("calMode set to false");
         }
         xSemaphoreGive(_calMutex);
+    } else {
+        _logger.warn(String("Calibration mode ") + (on ? "ON" : "OFF") +
+                     " not applied: calibration state busy - try again");
     }
 }
 
-void MotorSensorController::calMoveMotor(const char* runTimeStr, const char* axis) {
+// Jog request (web /moveAz /moveEl, serial MV_AZ MV_EL). runTimeStr is the jog
+// time in ms, its sign the direction; whitespace around the number is allowed
+// (serial passes " 600" for "MV_AZ 600"). 0 ends a running jog and is always
+// accepted. Anything that is not a whole number, or a time beyond
+// CAL_JOG_MAX_MS, is refused (not clamped), as is a jog while a power hold
+// applies (calJogHold()). A new request restarts the jog timer.
+MotorSensorController::CalJogResult MotorSensorController::calMoveMotor(const char* runTimeStr, const char* axis) {
     // No jogging while the hard stop is latched (cal mode itself may be entered/left)
     if (hardStop.load()) {
         noteHardStopRefusal("calibration jog");
-        return;
+        return { 409, "HARD STOP is on - release it to move the dish" };
     }
-    if (_calMutex != NULL && xSemaphoreTake(_calMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+
+    const char* s = (runTimeStr != nullptr) ? runTimeStr : "";
+    char* end = nullptr;
+    long runTime = strtol(s, &end, 10);   // skips leading whitespace; out of range -> LONG_MIN/MAX
+    bool isNumber = (end != s);
+    while (isNumber && isspace((unsigned char)*end)) end++;
+    if (isNumber && *end != '\0') isNumber = false;
+
+    CalJogResult result = { 200, nullptr };
+    if (_calMutex == NULL || xSemaphoreTake(_calMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        result = { 409, "Calibration state busy - try again" };
+    } else {
         if (!calMode) {
-            xSemaphoreGive(_calMutex);
-            Serial.println("Calibration mode OFF; ignoring calMove request.");
-            return;
+            result = { 200, "Calibration mode OFF; ignoring calMove request." };
+        } else if (!isNumber) {
+            result = { 400, "Jog refused: the jog time must be a whole number of milliseconds" };
+        } else if (runTime > CAL_JOG_MAX_MS || runTime < -CAL_JOG_MAX_MS) {
+            // Keep the text in step with CAL_JOG_MAX_MS
+            result = { 400, "Jog refused: the jog time is limited to 5000 ms in either direction" };
+        } else {
+            const char* hold = (runTime != 0) ? calJogHold(true) : nullptr;
+            if (hold != nullptr) {
+                result = { 409, hold };
+            } else {
+                _calRunTime = (int)runTime;
+                safeCopy(_calAxis, axis, sizeof(_calAxis));
+                _calState = 0;   // (re)start: the control task takes a new start time
+            }
         }
-        _calRunTime = atoi(runTimeStr);
-        safeCopy(_calAxis, axis, sizeof(_calAxis));
         xSemaphoreGive(_calMutex);
     }
+
+    if (result.reason != nullptr && result.status != 200) {
+        _logger.warn("Calibration jog " + String(axis != nullptr ? axis : "?") + " (" + String(s) + "): " + result.reason);
+    }
+    return result;
+}
+
+// Power hold that blocks calibration jogs (refused at request time, cancelled if
+// running), or nullptr. Deliberately not applied: the sensor (angle) hold - jogs
+// are open-loop and cal mode exists for untrusted angles - and a latched
+// over-power fault, since jogging back out is how a jam is freed.
+const char* MotorSensorController::calJogHold(bool request) const {
+    if (!ina219Manager.isSensorAvailable()) {
+        return request ? "Jog refused: power monitor (INA219) not responding" : "power monitor (INA219) not responding";
+    }
+    if (lowVoltageFault.load()) {
+        return request ? "Jog refused: low-voltage fault latched" : "low-voltage fault latched";
+    }
+    if (lowVoltageHold.load()) {
+        return request ? "Jog refused: low-voltage hold" : "low-voltage hold";
+    }
+    return nullptr;
+}
+
+// Ends any calibration jog (pending or running): both motors off, jog state
+// cleared. Returns false, with nothing changed, if _calMutex was busy.
+bool MotorSensorController::endCalJog(bool& wasJogging) {
+    wasJogging = false;
+    if (_calMutex == NULL || xSemaphoreTake(_calMutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    wasJogging = (_calRunTime != 0 || _calState != 0);
+    setPWM(_pwm_pin_az, 255);
+    setPWM(_pwm_pin_el, 255);
+    _calRunTime = 0;
+    _calAxis[0] = '\0';
+    _calState = 0;
+    _calJogAxis = CAL_JOG_NONE;
+    xSemaphoreGive(_calMutex);
+    return true;
+}
+
+// Calibration jog power supervision (safety task, every pass). The normal
+// over-power detection is off in cal mode; a running jog is held to its own
+// axis limit instead. Power above it continuously for OVER_POWER_FAULT_MS
+// cancels the jog with one WARN. No fault latches and no backoff runs, so the
+// user can jog back out (a new jog is allowed at once). The timer restarts when
+// no jog runs, the jog axis changes, cal mode is off or power data is untrusted.
+void MotorSensorController::serviceCalJogPower() {
+    uint8_t jog = calMode.load() ? _calJogAxis.load() : CAL_JOG_NONE;
+    bool dataStale = false;
+    if (jog == CAL_JOG_NONE || jog != _calJogPowerAxis || arePowerChecksSuspended(dataStale, true)) {
+        _calJogPowerAxis = jog;
+        _calJogOverPowerStart = 0;
+        _calJogPeakW = 0.0f;
+        return;
+    }
+
+    float power = ina219Manager.getPower();
+    int limit = (jog == CAL_JOG_AZ) ? _maxPowerFaultAz.load() : _maxPowerFaultEl.load();
+    if (power <= limit) {
+        _calJogOverPowerStart = 0;
+        _calJogPeakW = 0.0f;
+        return;
+    }
+
+    unsigned long now = millis();
+    if (_calJogOverPowerStart == 0) {
+        _calJogOverPowerStart = now;
+        _calJogPeakW = power;
+        return;
+    }
+    if (power > _calJogPeakW) _calJogPeakW = power;
+    if (now - _calJogOverPowerStart < OVER_POWER_FAULT_MS) return;
+
+    bool wasJogging = false;
+    if (!endCalJog(wasJogging)) {
+        // Calibration state busy: motors off now, cancel retried next pass
+        setPWM(_pwm_pin_az, 255);
+        setPWM(_pwm_pin_el, 255);
+        _logger.warn("Calibration jog over power: calibration state busy - retrying the cancel");
+        return;
+    }
+    _logger.warn("Calibration jog stopped: " + String(jog == CAL_JOG_AZ ? "AZ" : "EL") + " power " +
+                 String(_calJogPeakW, 1) + "W above the " + String(limit) +
+                 "W limit for over 1s. Rotator may be stuck or jammed. Make sure the stow bolt has been removed!");
+    _calJogOverPowerStart = 0;
+    _calJogPeakW = 0.0f;
 }
 
 bool MotorSensorController::calibrate_elevation() {
@@ -3274,83 +3412,88 @@ bool MotorSensorController::calibrate_elevation() {
 }
 
 void MotorSensorController::handleCalibrationMode() {
-    int calRunTime = 0;
-    char calAxis[4] = "";
-    int calState = 0;
-    unsigned long calMoveStartTime = 0;
-
-    // Read calibration state under mutex, and handle state 0→1 transition
-    // in the same acquisition to avoid a second mutex take per cycle
-    if (_calMutex != NULL && xSemaphoreTake(_calMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        calRunTime = _calRunTime;
-        safeCopy(calAxis, _calAxis, sizeof(calAxis));
-        calState = _calState;
-        calMoveStartTime = _calMoveStartTime;
-
-        // If state 0 with pending move, transition to state 1 immediately
-        if (calState == 0 && abs(calRunTime) > 0 && calAxis[0] != '\0') {
-            _calMoveStartTime = millis();
-            _calState = 1;
-            calState = 1;
-            calMoveStartTime = _calMoveStartTime;
-        }
-        xSemaphoreGive(_calMutex);
+    // The jog state is read, checked and acted on under one _calMutex take, so a
+    // jog ended by another task (cancelCalJog(), activateCalMode(false), the
+    // safety task's power check) is never followed by a stale full-power write.
+    if (_calMutex == NULL || xSemaphoreTake(_calMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        // State unavailable this tick: both motors off (a running jog goes on next tick)
+        analogWrite(_pwm_pin_az, 255);
+        analogWrite(_pwm_pin_el, 255);
+        return;
     }
 
-    if (calState == 0) {
-        if (abs(calRunTime) == 0 || calAxis[0] == '\0') {
-            analogWrite(_pwm_pin_az, 255);
-            analogWrite(_pwm_pin_el, 255);
-            digitalWrite(_pwm_pin_az, 1);
-            digitalWrite(_pwm_pin_el, 1);
-        }
-    } else if (calState == 1) {
-        int directionPin, pwmPin;
-        bool invert = false;
+    const char* holdReason = nullptr;   // logged after the mutex is released
+    bool badAxis = false;
+    char badAxisName[4] = "";
 
-        if (strcasecmp(calAxis, "AZ") == 0) {
+    // A pending request starts a jog (state 0 -> 1) with a new start time
+    if (_calState == 0 && _calRunTime != 0 && _calAxis[0] != '\0') {
+        _calMoveStartTime = millis();
+        _calState = 1;
+    }
+
+    if (_calState == 0) {
+        // No jog: both motors stopped
+        _calJogAxis = CAL_JOG_NONE;
+        analogWrite(_pwm_pin_az, 255);
+        analogWrite(_pwm_pin_el, 255);
+        digitalWrite(_pwm_pin_az, 1);
+        digitalWrite(_pwm_pin_el, 1);
+    } else {
+        int runTime = _calRunTime;
+        int directionPin = -1, pwmPin = -1, otherPwmPin = -1;
+        bool invert = false;
+        uint8_t jogAxis = CAL_JOG_NONE;
+
+        if (strcasecmp(_calAxis, "AZ") == 0) {
             directionPin = _ccw_pin_az;
             pwmPin = _pwm_pin_az;
+            otherPwmPin = _pwm_pin_el;
             invert = _azCfg.invertDir;
-        } else if (strcasecmp(calAxis, "EL") == 0) {
+            jogAxis = CAL_JOG_AZ;
+        } else if (strcasecmp(_calAxis, "EL") == 0) {
             directionPin = _ccw_pin_el;
             pwmPin = _pwm_pin_el;
+            otherPwmPin = _pwm_pin_az;
             invert = _elCfg.invertDir;
-        } else {
-            _logger.error("Invalid calibration axis: " + String(calAxis));
-            if (_calMutex != NULL && xSemaphoreTake(_calMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                _calRunTime = 0;
-                _calAxis[0] = '\0';
-                _calState = 0;
-                xSemaphoreGive(_calMutex);
-            }
-            return;
+            jogAxis = CAL_JOG_EL;
         }
 
-        // Hard stop engaged by another task while this tick was under way
-        // (runControlLoop() returns before cal mode while it is on)
-        if (hardStop.load()) {
-            setPWM(_pwm_pin_az, 255);
-            setPWM(_pwm_pin_el, 255);
-            return;
+        // End checks come before anything is driven, so an expired, stopped or
+        // blocked jog never gets another full-power tick
+        bool endJog = false;
+        if (jogAxis == CAL_JOG_NONE) {
+            badAxis = true;
+            safeCopy(badAxisName, _calAxis, sizeof(badAxisName));
+            endJog = true;
+        } else if (hardStop.load()) {
+            // Hard stop engaged by another task while this tick was under way
+            // (runControlLoop() returns before cal mode while it is on)
+            endJog = true;
+        } else if ((holdReason = calJogHold(false)) != nullptr) {
+            endJog = true;
+        } else if (runTime == 0 || millis() - _calMoveStartTime > (unsigned long)(runTime < 0 ? -runTime : runTime)) {
+            endJog = true;
         }
 
-        digitalWrite(directionPin, (calRunTime > 0) ^ invert);
-        analogWrite(pwmPin, 0);
-
-        unsigned long elapsedTime = millis() - calMoveStartTime;
-        if (elapsedTime > (unsigned long)abs(calRunTime)) {
+        if (endJog) {
             analogWrite(_pwm_pin_az, 255);
             analogWrite(_pwm_pin_el, 255);
-
-            if (_calMutex != NULL && xSemaphoreTake(_calMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                _calRunTime = 0;
-                _calAxis[0] = '\0';
-                _calState = 0;
-                xSemaphoreGive(_calMutex);
-            }
+            _calRunTime = 0;
+            _calAxis[0] = '\0';
+            _calState = 0;
+            _calJogAxis = CAL_JOG_NONE;
+        } else {
+            _calJogAxis = jogAxis;
+            analogWrite(otherPwmPin, 255);   // one motor at a time (the axis can change between requests)
+            digitalWrite(directionPin, (runTime > 0) ^ invert);
+            analogWrite(pwmPin, 0);
         }
     }
+    xSemaphoreGive(_calMutex);
+
+    if (badAxis) _logger.error("Invalid calibration axis: " + String(badAxisName));
+    if (holdReason != nullptr) _logger.warn("Calibration jog stopped: " + String(holdReason));
 }
 
 // =============================================================================
@@ -3538,14 +3681,8 @@ void MotorSensorController::resetAxisMotionState(AxisState& axis, KalmanState& k
 
 void MotorSensorController::cancelCalJog() {
     // What handleCalibrationMode() does when a jog ends normally
-    if (_calMutex != NULL && xSemaphoreTake(_calMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        bool jogging = (_calRunTime != 0 || _calState != 0);
-        setPWM(_pwm_pin_az, 255);
-        setPWM(_pwm_pin_el, 255);
-        _calRunTime = 0;
-        _calAxis[0] = '\0';
-        _calState = 0;
-        xSemaphoreGive(_calMutex);
+    bool jogging = false;
+    if (endCalJog(jogging)) {
         if (jogging) _logger.info("Calibration jog cancelled");
     } else {
         _logger.warn("STOP: calibration state busy - a running jog was not cancelled");

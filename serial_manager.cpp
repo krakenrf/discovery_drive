@@ -224,7 +224,8 @@ bool SerialManager::processCalibrationCommands() {
             Serial.println("SAFE MODE - command blocked");
             return true;
         }
-        _motorSensorCtrl.calMoveMotor(_inputString.substring(5).c_str(), "EL");
+        MotorSensorController::CalJogResult r = _motorSensorCtrl.calMoveMotor(_inputString.substring(5).c_str(), "EL");
+        if (r.reason != nullptr) Serial.println(r.reason);
         return true;
     }
 
@@ -235,7 +236,8 @@ bool SerialManager::processCalibrationCommands() {
             Serial.println("SAFE MODE - command blocked");
             return true;
         }
-        _motorSensorCtrl.calMoveMotor(_inputString.substring(5).c_str(), "AZ");
+        MotorSensorController::CalJogResult r = _motorSensorCtrl.calMoveMotor(_inputString.substring(5).c_str(), "AZ");
+        if (r.reason != nullptr) Serial.println(r.reason);
         return true;
     }
 
@@ -246,7 +248,7 @@ bool SerialManager::processCalibrationCommands() {
             return true;
         }
         _logger.info("CAL MODE ON");
-        _motorSensorCtrl.calMode = true;
+        _motorSensorCtrl.activateCalMode(true);
         return true;
     }
 
@@ -257,7 +259,7 @@ bool SerialManager::processCalibrationCommands() {
             return true;
         }
         _logger.info("CAL MODE OFF");
-        _motorSensorCtrl.calMode = false;
+        _motorSensorCtrl.activateCalMode(false);
         return true;
     }
 

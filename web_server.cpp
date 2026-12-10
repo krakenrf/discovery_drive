@@ -321,8 +321,13 @@ void WebServerManager::setupMotorControlRoutes() {
         if (server->hasArg("value")) {
             if (msc.calMode) {
                 String value = server->arg("value");
-                msc.calMoveMotor(value.c_str(), "AZ");
-                server->send(200, "text/plain", "Azimuth moved to: " + value);
+                // Refused (bad value 400, hold/busy 409) -> the page alerts the reason
+                MotorSensorController::CalJogResult r = msc.calMoveMotor(value.c_str(), "AZ");
+                if (r.reason != nullptr) {
+                    server->send(r.status, "text/plain", r.reason);
+                } else {
+                    server->send(200, "text/plain", "Azimuth moved to: " + value);
+                }
             } else {
                 server->send(200, "text/plain", "Cal Mode OFF");
             }
@@ -336,8 +341,13 @@ void WebServerManager::setupMotorControlRoutes() {
         if (server->hasArg("value")) {
             if (msc.calMode) {
                 String value = server->arg("value");
-                msc.calMoveMotor(value.c_str(), "EL");
-                server->send(200, "text/plain", "Elevation moved to: " + value);
+                // Refused (bad value 400, hold/busy 409) -> the page alerts the reason
+                MotorSensorController::CalJogResult r = msc.calMoveMotor(value.c_str(), "EL");
+                if (r.reason != nullptr) {
+                    server->send(r.status, "text/plain", r.reason);
+                } else {
+                    server->send(200, "text/plain", "Elevation moved to: " + value);
+                }
             } else {
                 server->send(200, "text/plain", "Cal Mode OFF");
             }

@@ -134,7 +134,15 @@ public:
 
     // Calibration and special functions
     void activateCalMode(bool on);
-    void calMoveMotor(const char* runTimeStr, const char* axis);
+    // calMoveMotor() outcome: reason == nullptr -> jog accepted. Otherwise reason
+    // is a static text and status the HTTP status for the web reply: 400 bad
+    // value, 409 refused (hard stop, hold, busy), 200 cal mode off (as before).
+    struct CalJogResult {
+        int status;
+        const char* reason;
+    };
+    CalJogResult calMoveMotor(const char* runTimeStr, const char* axis);
+    bool isCalJogActive() const { return _calJogAxis.load() != CAL_JOG_NONE; }
     bool calibrate_elevation();  // false if not in cal mode or the EL sensor is in hold
     void playOdeToJoy();
 
@@ -591,7 +599,7 @@ private:
     unsigned long _overPowerStartTime = 0;
     bool isAxisDriven(bool azimuth, bool ignoreLowVoltageHold = false);  // motor commanded to run (not latched/faulted/held)
     int powerThresholdFor(bool azActive, bool elActive);
-    bool arePowerChecksSuspended(bool& dataStale);   // INA219 data untrusted (safety task)
+    bool arePowerChecksSuspended(bool& dataStale, bool calJogDriven = false);   // INA219 data untrusted (safety task)
 
     // Power/voltage check gating: skip new power/voltage fault detection while the
     // I2C bus is suspect (recent sensor hold) or the INA219 data is stale
@@ -711,11 +719,27 @@ private:
     void resetAxisMotionState(AxisState& axis, KalmanState& kf, float setpoint);  // control task only
     void cancelCalJog();                                // any task
 
-    // Calibration state
+    // Calibration state (_calRunTime/_calAxis/_calState/_calMoveStartTime under _calMutex)
     std::atomic<int> _calRunTime{0};
     char _calAxis[4] = "";
     int _calState = 0;
     unsigned long _calMoveStartTime = 0;
+
+    // Calibration jog limits. A jog is open-loop at full power: its time is
+    // capped (a longer request is refused, not clamped), it is refused/cancelled
+    // while a power hold applies (calJogHold()), and the safety task cancels it
+    // on sustained over-power for its axis (no fault latch, no backoff).
+    static constexpr long CAL_JOG_MAX_MS = 5000;
+    static constexpr uint8_t CAL_JOG_NONE = 0;
+    static constexpr uint8_t CAL_JOG_AZ = 1;
+    static constexpr uint8_t CAL_JOG_EL = 2;
+    std::atomic<uint8_t> _calJogAxis{CAL_JOG_NONE};  // axis a jog is driving: set by the control task, cleared wherever a jog ends (any task)
+    uint8_t _calJogPowerAxis = CAL_JOG_NONE;         // safety task only: axis the jog power timer belongs to
+    unsigned long _calJogOverPowerStart = 0;         // safety task only (0 = not above the limit)
+    float _calJogPeakW = 0.0f;                       // safety task only: highest power in that window
+    const char* calJogHold(bool request) const;      // any task: power hold that blocks jogs, or nullptr
+    bool endCalJog(bool& wasJogging);                // any task: motors off, jog state cleared; false if _calMutex was busy
+    void serviceCalJogPower();                       // safety task only
 
     // Thread synchronization
     SemaphoreHandle_t _setPointMutex = NULL;
