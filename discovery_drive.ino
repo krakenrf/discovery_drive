@@ -36,7 +36,7 @@
 
 // Firmware version
 const char* FIRMWARE_VERSION = "2.2.1";
-
+ 
 // I2C pins/clock/timeout are defined in MotorSensorController (motor_controller.h)
 const int _SERIAL_BAUD = 19200;
 
@@ -226,8 +226,10 @@ void SafetyMonitor(void *pvParameters) {
 
   for(;;) {
     motorSensorCtrl.runSafetyLoop();
-    // Determine frequency based on fault status
-    xFrequency = motorSensorCtrl.global_fault ? 
+    // Fast rate while faulted and while an over-power backoff or a wind stow is
+    // being supervised (their power/progress checks need it)
+    xFrequency = (motorSensorCtrl.global_fault || motorSensorCtrl.isOverPowerBackoffActive() ||
+                  motorSensorCtrl.isWindStowActive()) ?
                 pdMS_TO_TICKS(100) : pdMS_TO_TICKS(500);
     // Delay for the appropriate time
     vTaskDelayUntil(&xLastWakeTime, xFrequency);

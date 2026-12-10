@@ -141,6 +141,7 @@ public:
     // Wind safety methods
     WindStowState getWindStowState();
     bool isWindStowActive();
+    bool isOverPowerBackoffActive() const { return _overPowerBackoff.load(); }
     void performWindStow();
     // "" when no stow, else "BLOCKED BY HARD STOP" (takes precedence), "MOVING",
     // "STOWED", "FAILED AZ", "FAILED EL", "FAILED AZ+EL" or "BLOCKED BY FAULT"
@@ -427,9 +428,14 @@ private:
         std::atomic<bool>* i2cErrorFlag = nullptr;      // sensor hold active
         std::atomic<uint32_t>* i2cErrorCount = nullptr; // total failed/rejected reads
         std::atomic<bool>* sensorReady = nullptr;       // azSensorReady / elSensorReady
+        std::atomic<int8_t>* driveDir = nullptr;        // _driveDirAz / _driveDirEl
         volatile float* setpoint = nullptr;
         volatile double* error = nullptr;
         volatile float* correctedAngle = nullptr;
+
+        // Drive direction resolveDirection() chose this tick (control task only);
+        // published to *driveDir by applyMotorOutput() if the motor is driven
+        int8_t pendingDriveDir = 0;
 
         // Direction lock
         int dirLockDirection = 0;
@@ -552,14 +558,21 @@ private:
     std::atomic<bool> _windStowFailedEl{false};
     std::atomic<uint32_t> _windStowGeneration{0};    // bumped by control task on each stow activation
     uint32_t _stowSeenGeneration = 0;                // safety task only
-    bool _stowRefValid[2] = {false, false};          // safety task only: [0] = AZ, [1] = EL
-    float _stowRefAngle[2] = {0.0f, 0.0f};           // safety task only
-    unsigned long _stowRefMs[2] = {0, 0};            // safety task only
+    // Progress reference for one axis (safety task only): the axis must move
+    // STOW_PROGRESS_MIN_DEG within STOW_PROGRESS_TIMEOUT_MS from it while driven
+    // with >= STOW_PROGRESS_MIN_ERROR_DEG left. Used by the stow and the over-power backoff.
+    struct ProgressRef {
+        bool valid = false;
+        float angle = 0.0f;
+        unsigned long ms = 0;
+    };
+    ProgressRef _stowProgress[2];                    // safety task only: [0] = AZ, [1] = EL
     unsigned long _stowOverPowerStart = 0;           // safety task only (0 = not above the ceiling)
     bool _stowBlockedLogged = false;                 // safety task only
     void serviceWindStowWatchdog();                  // safety task only
     void checkStowAxisProgress(int idx, bool driven, float angle, double error, const char* name,
                                std::atomic<bool>& failed);
+    bool axisProgressStalled(ProgressRef& ref, bool driven, float angle, double error);  // safety task only
 
     // Auto-home state
     std::atomic<unsigned long> _autoHomeTimeoutMs{180000};  // 3 minutes default
@@ -609,14 +622,39 @@ private:
     bool _elStartAnglePending = false;                // begin() / control task only
     int _overPowerFaultValue = 0;            // threshold value at time of detection
     const char* _overPowerFaultLabel = "";    // "AZ"/"EL"/"TOTAL" at time of detection
+    float _overPowerPeakW = 0.0f;            // safety task only: highest power in the current over-limit window
+    float _overPowerTripPowerW = 0.0f;       // safety task only: power that tripped the fault (peak at detection, raised by a backoff power abort)
 
-    // Over-power backoff: reverse each faulting axis by 20° before faulting
-    static constexpr float OVER_POWER_BACKOFF_DEG = 20.0f;
-    static constexpr unsigned long OVER_POWER_BACKOFF_MS = 10000;  // 10s timeout
-    std::atomic<bool> _overPowerBackoff = false;
-    unsigned long _overPowerBackoffStart = 0;
-    bool _overPowerBackoffAz = false;  // AZ is part of this backoff
-    bool _overPowerBackoffEl = false;  // EL is part of this backoff
+    // Over-power backoff: before the fault latches, each axis that was driven
+    // backs off OVER_POWER_BACKOFF_DEG against the direction it was driving
+    // (_driveDirAz/El), if the controller would take the short way there. The
+    // move is supervised every safety pass (power, progress, wrong way, hard
+    // stop); any abort or the timeout ends it at once. The fault always latches.
+    static constexpr float OVER_POWER_BACKOFF_DEG = 10.0f;
+    static constexpr unsigned long OVER_POWER_BACKOFF_MS = 10000;          // overall timeout
+    static constexpr unsigned long OVER_POWER_BACKOFF_SETTLE_MS = 1500;    // no power check before this (reversal + power average)
+    static constexpr float OVER_POWER_BACKOFF_MAX_ERROR_DEG = OVER_POWER_BACKOFF_DEG + 5.0f;  // pre-check: controller error to the target at most this (distance + margin)
+    static constexpr float OVER_POWER_BACKOFF_MIN_EL_TRAVEL_DEG = 1.0f;    // pre-check: EL travel left after the limits
+    static constexpr float OVER_POWER_BACKOFF_WRONG_WAY_DEG = 2.0f;        // abort if moved this far in the push direction
+    std::atomic<bool> _overPowerBackoff = false;     // set/cleared by safety task; read by setters, haltMotion() and SafetyMonitor (any task)
+    unsigned long _overPowerBackoffStart = 0;        // safety task only
+    bool _overPowerBackoffAz = false;                // safety task only: AZ is part of this backoff
+    bool _overPowerBackoffEl = false;                // safety task only: EL is part of this backoff
+    int8_t _backoffPushDir[2] = {0, 0};              // safety task only: [0] = AZ, [1] = EL, drive direction into the jam
+    float _backoffStartAngle[2] = {0.0f, 0.0f};      // safety task only: angle when the backoff started
+    ProgressRef _backoffProgress[2];                 // safety task only
+    unsigned long _backoffOverPowerStart = 0;        // safety task only (0 = not above the threshold)
+    float _backoffOverPowerPeakW = 0.0f;             // safety task only: highest power in that window
+    // Last drive direction applied by the control task: +1 = toward increasing
+    // corrected angle (the direction a positive error drives), -1 = decreasing,
+    // 0 = motor not driven this tick. Written by the control task, read by the safety task.
+    std::atomic<int8_t> _driveDirAz{0};
+    std::atomic<int8_t> _driveDirEl{0};
+    void startOverPowerBackoff(bool azActive, bool elActive);                // safety task only
+    bool prepareAxisBackoff(bool az, int8_t& dir, float& current, float& target, String& why);  // safety task only
+    void serviceOverPowerBackoff(float powerValue, bool powerChecksSuspended);  // safety task only
+    void endOverPowerBackoff(const String& message);                         // safety task only: abort/timeout
+    void stopAxisForOverPower(bool az);                                      // safety task only
 
     // Oscillation detection
     unsigned long _oscillationTimerStart = 0;
@@ -664,11 +702,12 @@ private:
     static constexpr uint8_t HALT_EL = 0x02;
     static constexpr unsigned long HARD_STOP_REFUSE_LOG_MS = 10000;   // refused-command log interval
     static constexpr unsigned long STOW_HARD_STOP_LOG_MS = 60000;     // "stow blocked by hard stop" reminder
-    std::atomic<uint8_t> _haltRequest{0};               // set by haltMotion() (any task), consumed by the control task
+    std::atomic<uint8_t> _haltRequest{0};               // set by haltMotion()/setHardStop() (any task) and the over-power backoff (safety task), consumed by the control task
     std::atomic<unsigned long> _hardStopRefuseLogMs{0}; // 0 = nothing logged yet
     unsigned long _stowHardStopLogMs = 0;               // safety task only
     bool _stowHardStopLogged = false;                   // safety task only
     void holdPresentPosition(bool az, bool el);         // any task: setpoints -> present position + manual-command side effects
+    void setSetpointsToPresentPosition(bool az, bool el);  // any task: setpoints -> present position only (internal setters)
     void resetAxisMotionState(AxisState& axis, KalmanState& kf, float setpoint);  // control task only
     void cancelCalJog();                                // any task
 
@@ -735,9 +774,13 @@ private:
     void updateDirectionLock(float setpoint_az, float setpoint_el,
                              bool setPointAzUpdated, bool setPointElUpdated);
 
-    // Angle calculation methods
+    // Angle calculation methods. angle_shortest_error_az()/angle_error_el() store
+    // the controller's error; computeAzError()/computeElError() return the same
+    // value without storing it (any task; AZ reads needs_unwind)
     void angle_shortest_error_az(float target_angle, float current_angle);
     void angle_error_el(float target_angle, float current_angle);
+    float computeAzError(float target_angle, float current_angle) const;
+    float computeElError(float target_angle, float current_angle) const;
     float correctAngle(float startAngle, float inputAngle);
     void calcIfNeedsUnwind(float correctedAngle_az);
 

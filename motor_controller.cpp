@@ -19,6 +19,8 @@
 #include "motor_controller.h"
 #include "weather_poller.h"  // Include for wind safety integration
 
+static float angleDiffDeg(float aDeg, float bDeg);  // signed, wrap-aware a - b in (-180, 180]; defined below
+
 // =============================================================================
 // CONSTRUCTOR AND INITIALIZATION
 // =============================================================================
@@ -56,6 +58,7 @@ void MotorSensorController::begin() {
     _az.i2cErrorFlag    = &i2cErrorFlag_az;
     _az.i2cErrorCount   = &i2cErrorCount_az;
     _az.sensorReady     = &azSensorReady;
+    _az.driveDir        = &_driveDirAz;
     _az.setpoint        = &_setpoint_az;
     _az.error           = &_error_az;
     _az.correctedAngle  = &_correctedAngle_az;
@@ -65,6 +68,7 @@ void MotorSensorController::begin() {
     _el.i2cErrorFlag    = &i2cErrorFlag_el;
     _el.i2cErrorCount   = &i2cErrorCount_el;
     _el.sensorReady     = &elSensorReady;
+    _el.driveDir        = &_driveDirEl;
     _el.setpoint        = &_setpoint_el;
     _el.error           = &_error_el;
     _el.correctedAngle  = &_correctedAngle_el;
@@ -245,16 +249,19 @@ void MotorSensorController::runControlLoop() {
     // Complete start-up of any axis whose sensor did not answer at boot
     serviceDeferredSensorInit(degAngleAz, degAngleEl);
 
+    // Motion-state reset request from haltMotion()/setHardStop() (any task) or the
+    // over-power backoff (safety task, core 0): drop the axis' Kalman velocity,
+    // PID/ramp state and direction lock here, in the task that owns them. The
+    // requester writes the new setpoint before the request bit, so taking the
+    // bits BEFORE reading the setpoints guarantees the reset uses the new
+    // setpoint. It is consumed before the hard-stop and force-stop returns
+    // below, so it is never lost or delayed by them.
+    uint8_t haltReq = _haltRequest.exchange(0);
+
     // Get current setpoints and update flags
     float current_setpoint_az = getSetPointAz();
     float current_setpoint_el = getSetPointEl();
 
-    // STOP request from haltMotion() (any task): drop the axis' Kalman velocity,
-    // PID/ramp state and direction lock here, in the task that owns them. It is
-    // consumed before the hard-stop and force-stop returns below, so it is never
-    // lost or delayed by them; haltMotion() has already set the new setpoints
-    // (read above) and its force stop keeps the motors off until then.
-    uint8_t haltReq = _haltRequest.exchange(0);
     if (haltReq & HALT_AZ) resetAxisMotionState(_az, _kalmanAz, current_setpoint_az);
     if (haltReq & HALT_EL) resetAxisMotionState(_el, _kalmanEl, current_setpoint_el);
 
@@ -266,6 +273,8 @@ void MotorSensorController::runControlLoop() {
     if (hardStop.load()) {
         setPWM(_pwm_pin_az, 255);
         setPWM(_pwm_pin_el, 255);
+        _driveDirAz = 0;
+        _driveDirEl = 0;
         resetAxisMotionState(_az, _kalmanAz, current_setpoint_az);
         resetAxisMotionState(_el, _kalmanEl, current_setpoint_el);
         angle_shortest_error_az(current_setpoint_az, getCorrectedAngleAz());
@@ -279,6 +288,8 @@ void MotorSensorController::runControlLoop() {
     if (stopUntil > 0 && millis() < stopUntil) {
         analogWrite(_pwm_pin_az, 255);
         analogWrite(_pwm_pin_el, 255);
+        _driveDirAz = 0;
+        _driveDirEl = 0;
         return;
     }
 
@@ -300,6 +311,9 @@ void MotorSensorController::runControlLoop() {
     // Execute control logic
     if (stopUntil > 0) _forceStopUntil = 0;
     if (calMode) {
+        // Cal jogs bypass the controller: no known drive direction (no backoff)
+        _driveDirAz = 0;
+        _driveDirEl = 0;
         handleCalibrationMode();
     } else if (_smoothTrackingEnabled.load() && !_windStowActive) {
         // Smooth tracking: Kalman filter interpolates setpoint, P-controller drives motor
@@ -453,97 +467,49 @@ void MotorSensorController::runSafetyLoop() {
         }
 
         if (_overPowerBackoff) {
-            // Axes are backing off before we throw the fault
-            bool azDone = !_overPowerBackoffAz || _isAzMotorLatched.load() || !setPointState_az.load();
-            bool elDone = !_overPowerBackoffEl || _isElMotorLatched.load() || !setPointState_el.load();
-            bool timedOut = (millis() - _overPowerBackoffStart >= OVER_POWER_BACKOFF_MS);
-
-            if ((azDone && elDone) || timedOut) {
-                if (timedOut) {
-                    _logger.warn("OVER POWER: Backoff timed out - faulting anyway");
-                } else {
-                    _logger.warn("OVER POWER: Backoff complete - now faulting");
-                }
-                _overPowerBackoff = false;
-                _overPowerBackoffAz = false;
-                _overPowerBackoffEl = false;
-                overPowerFault = true;
-            }
+            // Axes are backing off before we throw the fault (supervised)
+            serviceOverPowerBackoff(powerValue, powerChecksSuspended);
         } else if (overPowerFault) {
             // Already latched — don't re-run detection (would restart the backoff every pass)
             _overPowerStartTime = 0;
+            _overPowerPeakW = 0.0f;
         } else if (powerChecksSuspended) {
             _overPowerStartTime = 0;
+            _overPowerPeakW = 0.0f;
         } else {
             if (powerValue > activePowerThreshold) {
                 if (_overPowerStartTime == 0) {
                     _overPowerStartTime = millis();
-                } else if (millis() - _overPowerStartTime >= OVER_POWER_FAULT_MS) {
-                    // Sustained over-power detected — capture which threshold was exceeded
-                    _overPowerFaultValue = activePowerThreshold;
-                    if (azActive && elActive) _overPowerFaultLabel = "TOTAL";
-                    else if (azActive) _overPowerFaultLabel = "AZ";
-                    else if (elActive) _overPowerFaultLabel = "EL";
-                    else _overPowerFaultLabel = "TOTAL";
+                    _overPowerPeakW = powerValue;
+                } else {
+                    if (powerValue > _overPowerPeakW) _overPowerPeakW = powerValue;
+                    if (millis() - _overPowerStartTime >= OVER_POWER_FAULT_MS) {
+                        // Sustained over-power detected — capture which threshold was
+                        // exceeded and the highest power measured while above it
+                        _overPowerFaultValue = activePowerThreshold;
+                        _overPowerTripPowerW = _overPowerPeakW;
+                        if (azActive && elActive) _overPowerFaultLabel = "TOTAL";
+                        else if (azActive) _overPowerFaultLabel = "AZ";
+                        else if (elActive) _overPowerFaultLabel = "EL";
+                        else _overPowerFaultLabel = "TOTAL";
 
-                    // Back off each faulting axis by 20° opposite to its direction of travel
-                    float currentAz = getCorrectedAngleAz();
-                    float currentEl = getCorrectedAngleEl();
-                    double errorAz = getErrorAz();
-                    double errorEl = getErrorEl();
-                    _overPowerBackoff = true;
-                    _overPowerBackoffStart = millis();
-                    _overPowerBackoffAz = false;
-                    _overPowerBackoffEl = false;
-
-                    if (azActive) {
-                        float backoffAz = (errorAz >= 0)
-                            ? currentAz - OVER_POWER_BACKOFF_DEG
-                            : currentAz + OVER_POWER_BACKOFF_DEG;
-                        backoffAz = fmod(backoffAz, 360.0f);
-                        if (backoffAz < 0) backoffAz += 360.0f;
-                        setSetPointAzInternal(backoffAz);
-                        _overPowerBackoffAz = true;
-                        _logger.warn("OVER POWER: Backing off AZ " +
-                                     String(currentAz, 1) + "° -> " + String(backoffAz, 1) + "°");
+                        _logger.warn("OVER POWER: " + String(_overPowerFaultLabel) + " limit " +
+                                     String(_overPowerFaultValue) + "W exceeded - measured " +
+                                     String(_overPowerTripPowerW, 1) + "W. Backing off before faulting.");
+                        startOverPowerBackoff(azActive, elActive);
                     }
-
-                    if (elActive) {
-                        float backoffEl = (errorEl >= 0)
-                            ? currentEl - OVER_POWER_BACKOFF_DEG
-                            : currentEl + OVER_POWER_BACKOFF_DEG;
-                        float minEl = _extendedElEnabled ? -90.0f : 0.0f;
-                        backoffEl = constrain(backoffEl, minEl, 90.0f);
-                        setSetPointElInternal(backoffEl);
-                        _overPowerBackoffEl = true;
-                        _logger.warn("OVER POWER: Backing off EL " +
-                                     String(currentEl, 1) + "° -> " + String(backoffEl, 1) + "°");
-                    }
-
-                    // Stop non-backing-off axes immediately
-                    if (!_overPowerBackoffAz) {
-                        _isAzMotorLatched = true;
-                        setPWM(_pwm_pin_az, 255);
-                    }
-                    if (!_overPowerBackoffEl) {
-                        _isElMotorLatched = true;
-                        setPWM(_pwm_pin_el, 255);
-                    }
-
-                    _logger.warn("OVER POWER: " + String(_overPowerFaultLabel) +
-                                 " threshold (" + String(_overPowerFaultValue) +
-                                 "W) exceeded. Backing off before faulting.");
                 }
             } else {
                 _overPowerStartTime = 0;
+                _overPowerPeakW = 0.0f;
             }
         }
 
         if (overPowerFault) {
             global_fault = true;
-            errorText += "Power exceeded " + String(_overPowerFaultLabel) + " threshold (" +
-                         String(_overPowerFaultValue) + "W) for over 1s. Rotator may be stuck or jammed. Power: " +
-                         String(powerValue) + "W\n";
+            errorText += "Power exceeded the " + String(_overPowerFaultLabel) + " limit of " +
+                         String(_overPowerFaultValue) + "W for over 1s: " + String(_overPowerTripPowerW, 1) +
+                         "W when it tripped, " + String(powerValue, 1) + "W now. Rotator may be stuck or jammed. Make sure the stow bolt has been removed!\n";
             hasNewErrors = true;
         }
 
@@ -648,6 +614,7 @@ void MotorSensorController::runSafetyLoop() {
             _logger.warn("OVER POWER: Backoff interrupted by wind stow - fault latched");
         }
         _overPowerStartTime = 0;
+        _overPowerPeakW = 0.0f;
         if (overPowerFault || lowVoltageFault) {
             global_fault = true;  // stays latched after the stow
         }
@@ -670,6 +637,220 @@ void MotorSensorController::runSafetyLoop() {
         hasNewErrors = true;
         slowPrint(errorText, 0);
     }
+}
+
+// =============================================================================
+// OVER-POWER BACKOFF (safety task)
+// =============================================================================
+
+// Sustained over-power detected. Each axis that was driven backs off
+// OVER_POWER_BACKOFF_DEG against the direction the controller was driving it,
+// if the pre-check passes; every other axis is stopped. If no axis can back
+// off, the fault latches now.
+void MotorSensorController::startOverPowerBackoff(bool azActive, bool elActive) {
+    // Set first: blocks external setpoint changes while the targets go in
+    _overPowerBackoff = true;
+    _overPowerBackoffStart = millis();
+    _overPowerBackoffAz = false;
+    _overPowerBackoffEl = false;
+    _backoffOverPowerStart = 0;
+    uint8_t resetBits = 0;
+
+    for (int i = 0; i < 2; i++) {
+        bool az = (i == 0);
+        const char* name = az ? "AZ" : "EL";
+        if (!(az ? azActive : elActive)) {
+            stopAxisForOverPower(az);
+            continue;
+        }
+
+        int8_t dir = 0;
+        float current = 0.0f;
+        float target = 0.0f;
+        String why;
+        if (!prepareAxisBackoff(az, dir, current, target, why)) {
+            _logger.warn("OVER POWER: " + String(name) + " backoff skipped - " + why);
+            stopAxisForOverPower(az);
+            continue;
+        }
+
+        _backoffPushDir[i] = dir;
+        _backoffStartAngle[i] = current;
+        _backoffProgress[i].valid = false;
+        if (az) {
+            setSetPointAzInternal(target);
+            _overPowerBackoffAz = true;
+            resetBits |= HALT_AZ;
+        } else {
+            setSetPointElInternal(target);
+            _overPowerBackoffEl = true;
+            resetBits |= HALT_EL;
+        }
+        _logger.warn("OVER POWER: Backing off " + String(name) + " " + String(current, 1) + "° -> " +
+                     String(target, 1) + "° (was driving toward " + String(dir > 0 ? "increasing" : "decreasing") +
+                     " angle)");
+    }
+
+    // The control task drops the backing-off axes' Kalman velocity, PID/ramp
+    // state and direction lock (after the setpoints, see runControlLoop()), so
+    // the momentum of the push cannot delay the reversal
+    if (resetBits) _haltRequest.fetch_or(resetBits);
+
+    if (!_overPowerBackoffAz && !_overPowerBackoffEl) {
+        _logger.warn("OVER POWER: no axis can back off - faulting now");
+        _overPowerBackoff = false;
+        overPowerFault = true;
+    }
+}
+
+// Pre-check for one axis. It needs a known drive direction, and the controller
+// (same error maths as the control loop) must see the reverse target the short
+// way: an error opposite to the push direction and at most
+// OVER_POWER_BACKOFF_MAX_ERROR_DEG. Otherwise, e.g. when the AZ unwind logic
+// would route the target the long way round (into the jam), it is skipped.
+bool MotorSensorController::prepareAxisBackoff(bool az, int8_t& dir, float& current, float& target, String& why) {
+    dir = (az ? _driveDirAz : _driveDirEl).load();
+    if (dir == 0) {
+        why = "drive direction unknown (motor not driven by the controller)";
+        return false;
+    }
+    current = az ? getCorrectedAngleAz() : getCorrectedAngleEl();
+    if (!isfinite(current)) {
+        why = "angle unknown";
+        return false;
+    }
+
+    float error;
+    if (az) {
+        target = fmod(current - dir * OVER_POWER_BACKOFF_DEG, 360.0f);
+        if (target < 0) target += 360.0f;
+        error = computeAzError(target, current);
+    } else {
+        float el = (current > 180.0f) ? current - 360.0f : current;
+        float minEl = _extendedElEnabled ? -90.0f : 0.0f;
+        target = constrain(el - dir * OVER_POWER_BACKOFF_DEG, minEl, 90.0f);
+        if (fabsf(target - el) < OVER_POWER_BACKOFF_MIN_EL_TRAVEL_DEG) {
+            why = "less than " + String(OVER_POWER_BACKOFF_MIN_EL_TRAVEL_DEG, 0) + "° of travel left before the EL limit";
+            return false;
+        }
+        error = computeElError(target, current);
+    }
+
+    if (!(error * dir < 0.0f) || fabsf(error) > OVER_POWER_BACKOFF_MAX_ERROR_DEG) {
+        why = "reverse target not reachable the short way (controller error " + String(error, 1) + "°)";
+        return false;
+    }
+    return true;
+}
+
+// Supervises a running backoff, every safety pass. Any abort ends the whole
+// backoff at once (both axes stopped, fault latched); normal completion and the
+// timeout end it as before.
+void MotorSensorController::serviceOverPowerBackoff(float powerValue, bool powerChecksSuspended) {
+    unsigned long now = millis();
+
+    // d. Hard stop: the control task has already stopped the motors
+    if (hardStop.load()) {
+        endOverPowerBackoff("OVER POWER: Backoff cancelled by HARD STOP - fault latched");
+        return;
+    }
+
+    bool azDriven = isAxisDriven(true);
+    bool elDriven = isAxisDriven(false);
+
+    // a. Power above the normal threshold for the axes driven now (as in the
+    // normal detection), sustained, once the reversal and the INA219 average
+    // have settled (not on untrusted data: b and c still apply then)
+    if (now - _overPowerBackoffStart >= OVER_POWER_BACKOFF_SETTLE_MS && !powerChecksSuspended) {
+        int threshold = powerThresholdFor(azDriven, elDriven);
+        if (powerValue > threshold) {
+            if (_backoffOverPowerStart == 0) {
+                _backoffOverPowerStart = now;
+                _backoffOverPowerPeakW = powerValue;
+            } else {
+                if (powerValue > _backoffOverPowerPeakW) _backoffOverPowerPeakW = powerValue;
+                if (now - _backoffOverPowerStart >= OVER_POWER_FAULT_MS) {
+                    // The latched fault text shows the highest power that led to the fault
+                    if (_backoffOverPowerPeakW > _overPowerTripPowerW) _overPowerTripPowerW = _backoffOverPowerPeakW;
+                    endOverPowerBackoff("OVER POWER: Backoff aborted - power " + String(powerValue, 1) + "W above " +
+                                        String(threshold) + "W while backing off");
+                    return;
+                }
+            }
+        } else {
+            _backoffOverPowerStart = 0;
+        }
+    } else {
+        _backoffOverPowerStart = 0;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        bool az = (i == 0);
+        if (!(az ? _overPowerBackoffAz : _overPowerBackoffEl)) continue;
+        String name = az ? "AZ" : "EL";
+        float angle = az ? getCorrectedAngleAz() : getCorrectedAngleEl();
+
+        // b. No progress (same rule as the wind stow)
+        if (axisProgressStalled(_backoffProgress[i], az ? azDriven : elDriven, angle, az ? getErrorAz() : getErrorEl())) {
+            endOverPowerBackoff("OVER POWER: Backoff aborted - " + name + " moved less than " +
+                                String(STOW_PROGRESS_MIN_DEG, 0) + "° in " + String(STOW_PROGRESS_TIMEOUT_MS / 1000) + " s");
+            return;
+        }
+
+        // c. Wrong way: moved further in the direction it was pushing
+        float moved = angleDiffDeg(angle, _backoffStartAngle[i]);
+        if (moved * _backoffPushDir[i] >= OVER_POWER_BACKOFF_WRONG_WAY_DEG) {
+            endOverPowerBackoff("OVER POWER: Backoff aborted - " + name + " moved " + String(fabsf(moved), 1) +
+                                "° further in the direction it was pushing");
+            return;
+        }
+    }
+
+    if (now - _overPowerBackoffStart >= OVER_POWER_BACKOFF_MS) {
+        endOverPowerBackoff("OVER POWER: Backoff timed out - faulting anyway");
+        return;
+    }
+
+    bool azDone = !_overPowerBackoffAz || _isAzMotorLatched.load() || !setPointState_az.load();
+    bool elDone = !_overPowerBackoffEl || _isElMotorLatched.load() || !setPointState_el.load();
+    if (azDone && elDone) {
+        _logger.warn("OVER POWER: Backoff complete - now faulting");
+        _overPowerBackoff = false;
+        _overPowerBackoffAz = false;
+        _overPowerBackoffEl = false;
+        overPowerFault = true;
+    }
+}
+
+// Abort or timeout: both axes stop and hold their present position (no stale
+// backoff target is left to act on later), and the fault latches.
+void MotorSensorController::endOverPowerBackoff(const String& message) {
+    _logger.warn(message);
+    stopAxisForOverPower(true);
+    stopAxisForOverPower(false);
+    _overPowerBackoff = false;
+    _overPowerBackoffAz = false;
+    _overPowerBackoffEl = false;
+    _backoffOverPowerStart = 0;
+    _backoffProgress[0].valid = false;
+    _backoffProgress[1].valid = false;
+    overPowerFault = true;
+}
+
+// Stop one axis for the over-power fault: latched, PWM off, and its present
+// position as the setpoint with a reset of its motion state in the control
+// task. Latching alone is not enough in smooth tracking, which unlatches as
+// soon as the Kalman target (still moving into the jam) is out of tolerance.
+void MotorSensorController::stopAxisForOverPower(bool az) {
+    if (az) {
+        _isAzMotorLatched = true;
+        setPWM(_pwm_pin_az, 255);
+    } else {
+        _isElMotorLatched = true;
+        setPWM(_pwm_pin_el, 255);
+    }
+    setSetpointsToPresentPosition(az, !az);
+    _haltRequest.fetch_or(az ? HALT_AZ : HALT_EL);
 }
 
 
@@ -862,8 +1043,8 @@ void MotorSensorController::serviceWindStowWatchdog() {
     bool newStow = (generation != _stowSeenGeneration);
     bool active = _windStowActive.load() && !calMode.load();
     if (newStow || !active) {
-        _stowRefValid[0] = false;
-        _stowRefValid[1] = false;
+        _stowProgress[0].valid = false;
+        _stowProgress[1].valid = false;
         _stowOverPowerStart = 0;
         if (newStow) {
             _stowSeenGeneration = generation;
@@ -888,8 +1069,8 @@ void MotorSensorController::serviceWindStowWatchdog() {
             _stowHardStopLogMs = now;
             _logger.warn("Wind stow required but HARD STOP is active - dish is not protected");
         }
-        _stowRefValid[0] = false;
-        _stowRefValid[1] = false;
+        _stowProgress[0].valid = false;
+        _stowProgress[1].valid = false;
         _stowOverPowerStart = 0;
         return;
     }
@@ -900,8 +1081,8 @@ void MotorSensorController::serviceWindStowWatchdog() {
             _stowBlockedLogged = true;
             _logger.error("WIND STOW BLOCKED by fault - rotator cannot move");
         }
-        _stowRefValid[0] = false;
-        _stowRefValid[1] = false;
+        _stowProgress[0].valid = false;
+        _stowProgress[1].valid = false;
         _stowOverPowerStart = 0;
         return;
     }
@@ -942,33 +1123,48 @@ void MotorSensorController::serviceWindStowWatchdog() {
 // is not driven (reached target, latched, sensor hold, ...).
 void MotorSensorController::checkStowAxisProgress(int idx, bool driven, float angle, double error,
                                                   const char* name, std::atomic<bool>& failed) {
-    if (!driven || failed.load() || isnan(angle) || isnan(error) ||
-        fabs(error) < STOW_PROGRESS_MIN_ERROR_DEG) {
-        _stowRefValid[idx] = false;
+    if (failed.load()) {
+        _stowProgress[idx].valid = false;
         return;
     }
-
-    unsigned long now = millis();
-    if (!_stowRefValid[idx]) {
-        _stowRefValid[idx] = true;
-        _stowRefAngle[idx] = angle;
-        _stowRefMs[idx] = now;
-        return;
-    }
-
-    // Wrap-aware: AZ crosses 0/360, and EL reads e.g. 359.9 for -0.1
-    float moved = fabsf(angle - _stowRefAngle[idx]);
-    if (moved > 180.0f) moved = 360.0f - moved;
-
-    if (moved >= STOW_PROGRESS_MIN_DEG) {
-        _stowRefAngle[idx] = angle;
-        _stowRefMs[idx] = now;
-    } else if (now - _stowRefMs[idx] >= STOW_PROGRESS_TIMEOUT_MS) {
+    if (axisProgressStalled(_stowProgress[idx], driven, angle, error)) {
         failed = true;
-        _stowRefValid[idx] = false;
         _logger.error("WIND STOW FAILED: " + String(name) + " moved less than " + String(STOW_PROGRESS_MIN_DEG, 0) +
                       "° in " + String(STOW_PROGRESS_TIMEOUT_MS / 1000) + " s - axis stopped (possible jam)");
     }
+}
+
+// Progress rule shared by the stow and the over-power backoff (safety task).
+// Returns true once a driven axis with >= STOW_PROGRESS_MIN_ERROR_DEG left has
+// moved less than STOW_PROGRESS_MIN_DEG within STOW_PROGRESS_TIMEOUT_MS of its
+// reference (the reference is then dropped). The reference restarts whenever
+// the axis is not driven or close to its target.
+bool MotorSensorController::axisProgressStalled(ProgressRef& ref, bool driven, float angle, double error) {
+    if (!driven || isnan(angle) || isnan(error) || fabs(error) < STOW_PROGRESS_MIN_ERROR_DEG) {
+        ref.valid = false;
+        return false;
+    }
+
+    unsigned long now = millis();
+    if (!ref.valid) {
+        ref.valid = true;
+        ref.angle = angle;
+        ref.ms = now;
+        return false;
+    }
+
+    // Wrap-aware: AZ crosses 0/360, and EL reads e.g. 359.9 for -0.1
+    float moved = fabsf(angle - ref.angle);
+    if (moved > 180.0f) moved = 360.0f - moved;
+
+    if (moved >= STOW_PROGRESS_MIN_DEG) {
+        ref.angle = angle;
+        ref.ms = now;
+    } else if (now - ref.ms >= STOW_PROGRESS_TIMEOUT_MS) {
+        ref.valid = false;
+        return true;
+    }
+    return false;
 }
 
 
@@ -1464,6 +1660,7 @@ void MotorSensorController::actuateMotor(const AxisConfig& cfg, AxisState& axis,
     // setpoint, direction lock and Kalman state are left untouched.
     if (isAxisMotionBlocked(axis)) {
         setPWM(cfg.pwmPin, 255);
+        axis.driveDir->store(0);
         axis.currentSpeed = minSpeed;
         axis.prevPidOutput = 0.0;
         axis.errorIntegral = 0.0;
@@ -1477,6 +1674,7 @@ void MotorSensorController::actuateMotor(const AxisConfig& cfg, AxisState& axis,
         if (axis.isMotorLatched->load() || !axis.setPointState->load()) {
             // EL has reached home (latched or within tolerance) — keep it stopped
             setPWM(cfg.pwmPin, 255);
+            axis.driveDir->store(0);
             axis.currentSpeed = minSpeed;
             *axis.isMotorLatched = true;
             return;
@@ -1530,6 +1728,10 @@ MotorSensorController::DirectionResult MotorSensorController::resolveDirection(
         const AxisConfig& cfg, AxisState& axis, double error) {
     bool dirLock = _directionLockEnabled.load() && (axis.dirLockDirection != 0);
 
+    // fwd is the direction-pin sense; fwd ^ invertDir is the controller's
+    // direction: true = toward increasing angle (what a positive error asks for).
+    // That is recorded in pendingDriveDir as +1/-1 and published by
+    // applyMotorOutput() if the motor is actually driven this tick.
     if (dirLock) {
         // Direction locked to setpoint movement direction
         double axisError = getAxisError(axis);
@@ -1543,22 +1745,26 @@ MotorSensorController::DirectionResult MotorSensorController::resolveDirection(
                 bool fwd = (axis.dirLockDirection * (*cfg.P) > 0) ^ cfg.invertDir;
                 digitalWrite(cfg.dirPin, fwd ? LOW : HIGH);
                 setPWM(cfg.pwmPin, 255);
+                axis.driveDir->store(0);
                 return { true };
             }
             // Dish never reached correct side, or error is large (unwind) —
             // use normal P-control to drive toward target
             bool fwd2 = (error >= 0) ^ cfg.invertDir;
             digitalWrite(cfg.dirPin, fwd2 ? LOW : HIGH);
+            axis.pendingDriveDir = (fwd2 ^ cfg.invertDir) ? 1 : -1;
         } else {
             // Error agrees with locked direction — mark that dish has been on correct side
             axis.dirLockHasTracked = true;
             bool fwd = (axis.dirLockDirection * (*cfg.P) > 0) ^ cfg.invertDir;
             digitalWrite(cfg.dirPin, fwd ? LOW : HIGH);
+            axis.pendingDriveDir = (fwd ^ cfg.invertDir) ? 1 : -1;
         }
     } else {
         // Normal: set direction based on error sign
         bool fwd = (error >= 0) ^ cfg.invertDir;
         digitalWrite(cfg.dirPin, fwd ? LOW : HIGH);
+        axis.pendingDriveDir = (fwd ^ cfg.invertDir) ? 1 : -1;
     }
 
     return { false };
@@ -1580,10 +1786,12 @@ void MotorSensorController::applyMotorOutput(const AxisConfig& cfg, AxisState& a
         !isAxisMotionBlocked(axis)) {
         axis.currentSpeed = targetSpeed;
         setPWM(cfg.pwmPin, targetSpeed);
+        axis.driveDir->store(axis.pendingDriveDir);   // the direction just applied (over-power backoff)
     } else {
         // Stop motor
         setPWM(cfg.pwmPin, 255);
         axis.currentSpeed = minSpeed;
+        axis.driveDir->store(0);
     }
 }
 
@@ -1685,6 +1893,13 @@ void MotorSensorController::setPWM(int pin, int PWM) {
 // =============================================================================
 
 void MotorSensorController::angle_shortest_error_az(float target_angle, float current_angle) {
+    setErrorAz(computeAzError(target_angle, current_angle));
+}
+
+// The AZ error the controller acts on (shortest path, overridden by the unwind
+// state near 0/360). Pure apart from reading needs_unwind; shared by the
+// control loop and the over-power backoff pre-check.
+float MotorSensorController::computeAzError(float target_angle, float current_angle) const {
     // Normalize angles to 0-360 range
     target_angle = fmod(target_angle, 360);
     if (target_angle < 0) target_angle += 360;
@@ -1718,10 +1933,14 @@ void MotorSensorController::angle_shortest_error_az(float target_angle, float cu
         }
     }
 
-    setErrorAz(error);
+    return error;
 }
 
 void MotorSensorController::angle_error_el(float target_angle, float current_angle) {
+    setErrorEl(computeElError(target_angle, current_angle));
+}
+
+float MotorSensorController::computeElError(float target_angle, float current_angle) const {
     // Map both angles to signed [-180, 180] centered at 0° (horizon), then take a
     // linear difference — NO shortest-path wrap. Elevation has a forbidden zone in
     // (90, 270): the dish cannot physically traverse 180°. A wrapped error would
@@ -1736,7 +1955,7 @@ void MotorSensorController::angle_error_el(float target_angle, float current_ang
     if (current_angle < 0) current_angle += 360;
     if (current_angle > 180) current_angle -= 360;
 
-    setErrorEl(target_angle - current_angle);
+    return target_angle - current_angle;
 }
 
 float MotorSensorController::correctAngle(float startAngle, float inputAngle) {
@@ -3266,6 +3485,18 @@ void MotorSensorController::noteHardStopRefusal(const char* what) {
 }
 
 void MotorSensorController::holdPresentPosition(bool az, bool el) {
+    setSetpointsToPresentPosition(az, el);
+
+    // Same side effects as a manual setpoint command (setSetPointAz/El)
+    _lastManualSetpointTime = millis();
+    if (_windTrackingActive) {
+        _logger.info("  Deactivating wind tracking due to manual command");
+        setWindTrackingActive(false);
+    }
+    _autoHomeActive = false;
+}
+
+void MotorSensorController::setSetpointsToPresentPosition(bool az, bool el) {
     // Present position, normalised like any external setpoint. An axis whose
     // sensor has never been ready has no trustworthy angle: its setpoint is left
     // alone (it cannot move anyway). An axis in sensor hold is stopped, so its
@@ -3287,14 +3518,6 @@ void MotorSensorController::holdPresentPosition(bool az, bool el) {
             setSetPointElInternal(e);
         }
     }
-
-    // Same side effects as a manual setpoint command (setSetPointAz/El)
-    _lastManualSetpointTime = millis();
-    if (_windTrackingActive) {
-        _logger.info("  Deactivating wind tracking due to manual command");
-        setWindTrackingActive(false);
-    }
-    _autoHomeActive = false;
 }
 
 // Control task only: forget the axis' motion history so it neither carries on

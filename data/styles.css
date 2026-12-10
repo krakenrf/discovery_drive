@@ -59,9 +59,12 @@ th{background-color:#f2f2f2}
 .error-messages-section{margin-top:20px;padding-top:20px;border-top:1px solid #ddd}
 .error-messages-section h3{color:#0056b3;margin-bottom:10px;margin-top:0}
 .error-messages-container{position:relative}
-#pauseScrollBtn{position:absolute;top:5px;right:120px;z-index:10;background-color:#ffc107;color:#856404;border:none;border-radius:3px;padding:5px 10px;font-size:12px;cursor:pointer}
+.log-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:10px 0}
+.log-toolbar button{margin:0}
+.log-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px;margin-left:auto}
+#pauseScrollBtn{background-color:#ffc107;color:#856404;border:none;border-radius:3px;padding:5px 10px;font-size:12px;cursor:pointer}
 #pauseScrollBtn:hover{background-color:#ffcd39}
-#clearErrorsBtn{position:absolute;top:5px;right:5px;z-index:10;background-color:#dc3545;color:white;border:none;border-radius:3px;padding:5px 10px;font-size:12px;cursor:pointer}
+#clearErrorsBtn{background-color:#dc3545;color:white;border:none;border-radius:3px;padding:5px 10px;font-size:12px;cursor:pointer}
 #clearErrorsBtn:hover{background-color:#c82333}
 #errorMessages{width:100%;height:120px;padding:10px;border:1px solid #ddd;border-radius:5px;background-color:#f8f9fa;font-family:'Courier New', monospace;font-size:12px;color:#333;resize:vertical;overflow-y:auto;white-space:pre-wrap;box-sizing:border-box}
 #errorMessages:empty::placeholder{color:#6c757d;font-style:italic}
@@ -95,6 +98,8 @@ tr.section-divider td{border:none;padding:2px;background-color:transparent}
 .status-grid{grid-template-columns:minmax(0, 1fr)}
 .status-grid .status-item:nth-child(4n+1),.status-grid .status-item:nth-child(4n+2){background-color:transparent}
 .status-grid .status-item:nth-child(odd){background-color:#f9f9f9}
+.log-toolbar{justify-content:center}
+.log-actions{margin-left:0;justify-content:center}
 }
 .table-group-header{background-color:#e8f0fe !important;font-weight:bold;color:#0056b3;padding:6px 8px !important;font-size:0.9em;text-align:center !important}
 .editable{cursor:pointer;border-bottom:1px dashed #aaa;padding:1px 4px;border-radius:2px;transition:background-color 0.15s}

@@ -143,10 +143,14 @@
 </table>
 <div class="error-messages-section">
 <h3>System Messages</h3>
-<div class="error-messages-container">
+<div class="log-toolbar">
+<button id="downloadLogsBtn" onclick="downloadLogs()">Download Logs</button>
+<div class="log-actions">
 <button id="pauseScrollBtn" onclick="toggleLogScrollPause()">Pause</button>
 <button id="clearErrorsBtn" onclick="clearErrorMessages()">Clear Messages</button>
-<button id="downloadLogsBtn" onclick="downloadLogs()">Download Logs</button>
+</div>
+</div>
+<div class="error-messages-container">
 <textarea id="errorMessages" readonly placeholder="No system messages..."></textarea>
 </div>
 </div>
