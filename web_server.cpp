@@ -114,20 +114,19 @@ void WebServerManager::setupRoutes() {
 void WebServerManager::setupStaticRoutes() {
     // Cache static assets for 1 hour — on page refresh, the browser serves
     // these from cache instead of hitting the ESP32, which can only handle
-    // one request per handleClient() tick.
+    // one request per handleClient() tick. The max-age goes out only with a
+    // served file: a 404 or 503 is no-store, so it is not kept once the file is
+    // there (the no-store middleware skips these URLs; this is their only header).
     server->on("/styles.css", HTTP_GET, [this]() {
-        server->sendHeader("Cache-Control", "max-age=3600");
-        handleStaticFile("/styles.css", "text/css");
+        handleStaticFile("/styles.css", "text/css", "max-age=3600");
     });
 
     server->on("/script.js", HTTP_GET, [this]() {
-        server->sendHeader("Cache-Control", "max-age=3600");
-        handleStaticFile("/script.js", "application/javascript");
+        handleStaticFile("/script.js", "application/javascript", "max-age=3600");
     });
 
     server->on("/Logo-Circle-Cream.png", HTTP_GET, [this]() {
-        server->sendHeader("Cache-Control", "max-age=86400");
-        handleStaticFile("/Logo-Circle-Cream.png", "image/png");
+        handleStaticFile("/Logo-Circle-Cream.png", "image/png", "max-age=86400");
     });
 }
 
@@ -137,6 +136,7 @@ void WebServerManager::setupMainPageRoutes() {
         // Stream HTML directly from LittleFS — no ~40KB heap allocation.
         // Checkbox states are synced by JavaScript via /config and /status.
         // Filesystem not mounted or /index.html missing: the built-in fallback page.
+        // Served page: no Cache-Control (as before); fallback page and 503: no-store.
         if (!streamStaticFile("/index.html", "text/html")) sendFallbackPage();
     });
 
@@ -1870,24 +1870,28 @@ String WebServerManager::createRestartResponse(const String& title, const String
            "</html>\n";
 }
 
-void WebServerManager::handleStaticFile(const String& filePath, const String& contentType) {
-    if (!streamStaticFile(filePath, contentType)) {
+void WebServerManager::handleStaticFile(const String& filePath, const String& contentType, const char* cacheControl) {
+    if (!streamStaticFile(filePath, contentType, cacheControl)) {
+        server->sendHeader("Cache-Control", "no-store");   // not kept once the file is there
         server->send(404, "text/plain", "File not found: " + filePath);
     }
 }
 
-// Streams a file from LittleFS. Returns false, having sent nothing, if the file
-// cannot be served (filesystem not mounted - LittleFS is then not touched at all -
-// or file missing); the caller answers. A busy file mutex is answered here (503).
-bool WebServerManager::streamStaticFile(const String& filePath, const String& contentType) {
+// Streams a file from LittleFS, with cacheControl (if given) as its only
+// Cache-Control header. Returns false, having sent nothing, if the file cannot be
+// served (filesystem not mounted - LittleFS is then not touched at all - or file
+// missing); the caller answers. A busy file mutex is answered here (503, no-store).
+bool WebServerManager::streamStaticFile(const String& filePath, const String& contentType, const char* cacheControl) {
     if (!StorageStatus::fsMounted()) return false;
     if (xSemaphoreTake(_fileMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        server->sendHeader("Cache-Control", "no-store");
         server->send(503, "text/plain", "Server busy");
         return true;
     }
     File file = LittleFS.open(filePath, "r");
     bool found = (bool)file;
     if (found) {
+        if (cacheControl != nullptr && cacheControl[0] != '\0') server->sendHeader("Cache-Control", cacheControl);
         server->streamFile(file, contentType);
         file.close();
     }

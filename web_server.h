@@ -63,7 +63,8 @@ public:
     
     // Content and response methods
     String createRestartResponse(const String& title, const String& message);
-    void handleStaticFile(const String& filePath, const String& contentType);
+    // cacheControl goes out only with a served file; a 404 or 503 is sent no-store
+    void handleStaticFile(const String& filePath, const String& contentType, const char* cacheControl = nullptr);
     String loadIndexHTML();
 
     // Authentication getters and setters
@@ -129,7 +130,7 @@ private:
     void sendOTAResponse(const String& message, bool success = true);
     
     // Utility methods for file handling and HTML generation
-    bool streamStaticFile(const String& filePath, const String& contentType);
+    bool streamStaticFile(const String& filePath, const String& contentType, const char* cacheControl = nullptr);
     void sendFallbackPage();
     bool verifyUploadedFile(const String& filename, size_t expectedSize);
     String generateOTAUploadHTML();
