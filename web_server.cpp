@@ -18,6 +18,7 @@
  
 #include "web_server.h"
 #include "emc_test.h"  // EMC_TEST_BUILD
+#include "net_ports.h"
 
 // Rounding helpers — control JSON precision without String heap allocations
 static inline float r2(float v) { return roundf(v * 100.0f) / 100.0f; }
@@ -39,7 +40,8 @@ WebServerManager::WebServerManager(Preferences& prefs, MotorSensorController& mo
 }
 
 void WebServerManager::begin() {
-    server = new WebServer(preferences.getInt("http_port", 80));
+    int httpPort = getNetPorts(preferences).http;
+    server = new WebServer(httpPort);
 
     safeCopy(wifi_ssid, preferences.getString("wifi_ssid", "").c_str(), sizeof(wifi_ssid));
     safeCopy(wifi_password, preferences.getString("wifi_password", "").c_str(), sizeof(wifi_password));
@@ -49,7 +51,7 @@ void WebServerManager::begin() {
     setupRoutes();
 
     server->begin();
-    _logger.info("HTTP server started");
+    _logger.info("HTTP server started on port " + String(httpPort));
 }
 
 // =============================================================================
@@ -505,7 +507,7 @@ void WebServerManager::setupConfigurationRoutes() {
             hostname.trim();
             if (hostname.length() > 0 && hostname.length() <= 32) {
                 preferences.putString("hostname", hostname);
-                String newUrl = "http://" + hostname + ".local:" + String(preferences.getInt("http_port", 80));
+                String newUrl = "http://" + hostname + ".local:" + String(getNetPorts(preferences).http);
                 String htmlResponse = "<!DOCTYPE html>\n"
                     "<html>\n<head>\n<title>Hostname Updated!</title>\n"
                     "<script>\n"
@@ -538,35 +540,46 @@ void WebServerManager::setupConfigurationRoutes() {
         }
     });
 
+    // Each port sent (present and not empty) must be a whole number 1..65535, and
+    // the resulting pair (a port not sent keeps its effective value) must differ;
+    // otherwise 400 and nothing is saved. An unchanged pair with valid stored
+    // values is a 204 without a restart. Both ports are written, so invalid
+    // stored values (see net_ports.h) end up replaced by valid ones.
     server->on("/setPorts", HTTP_POST, [this]() {
-        bool updated = false;
-
-        if (server->hasArg("http_port")) {
-            String httpPortValue = server->arg("http_port");
-            if (httpPortValue.length() > 0) {
-                int http_port = httpPortValue.toInt();
-                preferences.putInt("http_port", http_port);
-                updated = true;
+        NetPorts current = getNetPorts(preferences);
+        const char* args[2] = { "http_port", "rotctl_port" };
+        int ports[2] = { current.http, current.rotctl };
+        for (int i = 0; i < 2; i++) {
+            if (!server->hasArg(args[i])) continue;
+            String value = server->arg(args[i]);
+            value.trim();
+            if (value.length() == 0) continue;
+            if (!parseNetPort(value, ports[i])) {
+                server->send(400, "text/plain", "Port must be a whole number from 1 to 65535");
+                return;
             }
         }
-
-        if (server->hasArg("rotctl_port")) {
-            String rotctlPortValue = server->arg("rotctl_port");
-            if (rotctlPortValue.length() > 0) {
-                int rotctl_port = rotctlPortValue.toInt();
-                preferences.putInt("rotctl_port", rotctl_port);
-                updated = true;
-            }
+        if (ports[0] == ports[1]) {
+            server->send(400, "text/plain", "HTTP port and rotctl port must be different");
+            return;
         }
-
-        if (updated) {
-            String htmlResponse = createRestartResponse("Port Parameters Updated!", "Ports Updated! Restarting...");
-            server->send(200, "text/html", htmlResponse);
-            delay(1000);
-            ESP.restart();
-        } else {
+        if (ports[0] == current.http && ports[1] == current.rotctl && !current.corrected) {
             server->send(204);
+            return;
         }
+
+        bool httpOk = preferences.putInt("http_port", ports[0]) != 0;
+        bool rotctlOk = preferences.putInt("rotctl_port", ports[1]) != 0;
+        if (httpOk && rotctlOk) {
+            _logger.info("Ports set: HTTP " + String(ports[0]) + ", rotctl " + String(ports[1]) + " - restarting");
+        } else {
+            _logger.error("Saving the ports failed (HTTP " + String(ports[0]) + ", rotctl " + String(ports[1]) + ")");
+        }
+        // The Go Back button points at the port read back (what the next boot uses)
+        String htmlResponse = createRestartResponse("Port Parameters Updated!", "Ports Updated! Restarting...");
+        server->send(200, "text/html", htmlResponse);
+        delay(1000);
+        ESP.restart();
     });
 
     // Max speed limits in percent (0..100), set through setMaxSpeedPercent(). Every
@@ -1081,8 +1094,9 @@ void WebServerManager::setupAPIRoutes() {
         doc.clear();
 
         // Network configuration (NVS reads)
-        doc["http_port"] = preferences.getInt("http_port", 80);
-        doc["rotctl_port"] = preferences.getInt("rotctl_port", 4533);
+        NetPorts ports = getNetPorts(preferences);   // effective values (what the servers use)
+        doc["http_port"] = ports.http;
+        doc["rotctl_port"] = ports.rotctl;
         doc["hostname"] = preferences.getString("hostname", "discoverydrive");
         // getString returns "" (not the default) when hotspot mode saved an empty SSID
         String savedSsid = preferences.getString("wifi_ssid", "");
@@ -1642,7 +1656,7 @@ String WebServerManager::createRestartResponse(const String& title, const String
            "<body onload=\"enableButton()\">\n"
            "<h1>" + message + "</h1>\n"
            "<button id='backButton' onclick=\"window.location.href='http://' + window.location.hostname + ':" + 
-           String(preferences.getInt("http_port", 80)) + "'\" disabled>Go Back (10)</button>\n"
+           String(getNetPorts(preferences).http) + "'\" disabled>Go Back (10)</button>\n"
            "</body>\n"
            "</html>\n";
 }

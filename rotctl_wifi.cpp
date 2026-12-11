@@ -25,9 +25,10 @@ RotctlWifi::RotctlWifi(Preferences& prefs, MotorSensorController& motorSensorCtr
 }
 
 void RotctlWifi::begin() {
-    _rotator_server = new WiFiServer(_preferences.getInt("rotctl_port", DEFAULT_ROTCTL_PORT));
+    int port = getNetPorts(_preferences).rotctl;
+    _rotator_server = new WiFiServer(port);
     _rotator_server->begin();
-    _logger.info("Rotator rotctl TCP server started");
+    _logger.info("Rotator rotctl TCP server started on port " + String(port));
 }
 
 void RotctlWifi::rotctlWifiLoop(bool serialActive, bool stellariumOn) {

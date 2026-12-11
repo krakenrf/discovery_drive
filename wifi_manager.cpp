@@ -20,6 +20,7 @@
  */
  
 #include "wifi_manager.h"
+#include "net_ports.h"
 
 // Static member initialization
 WiFiManager* WiFiManager::_instance = nullptr;
@@ -40,7 +41,7 @@ static void logEspError(Logger& logger, const char* what, esp_err_t err) {
 // Core functionality methods
 void WiFiManager::begin() {
     safeCopy(_hostname, _preferences.getString("hostname", "discoverydrive").c_str(), sizeof(_hostname));
-    _httpPort = _preferences.getInt("http_port", 80);
+    _httpPort = getNetPorts(_preferences).http;
 
     if (_preferences.getBool("wifiDisabled", false)) {
         wifiDisabled = true;
@@ -427,7 +428,7 @@ bool WiFiManager::enterApFallback() {
     _lastStaRetryMs = millis();  // first background retry one interval from now
 
     _logger.warn("Fallback hotspot '" + String(_ap_ssid) + "' active at http://" + String(_apIpAddr) +
-                 " - still retrying '" + String(wifi_ssid) + "' every " +
+                 httpPortSuffix(_httpPort) + " - still retrying '" + String(wifi_ssid) + "' every " +
                  String(AP_FALLBACK_RETRY_IDLE_MS / 1000) + " s while the hotspot is unused (held off for " +
                  String(AP_FALLBACK_RETRY_BUSY_MS / 60000) + " min after a client joins)");
     return true;
@@ -769,7 +770,8 @@ void WiFiManager::wifi_event_handler(void* arg, esp_event_base_t event_base, int
         // (Re)start mDNS every time we get an IP
         MDNS.end();
         if (MDNS.begin(inst->_hostname)) {
-            inst->_logger.info("mDNS responder started: http://" + String(inst->_hostname) + ".local");
+            inst->_logger.info("mDNS responder started: http://" + String(inst->_hostname) + ".local" +
+                               httpPortSuffix(inst->_httpPort));
             MDNS.addService("http", "tcp", inst->_httpPort);
         } else {
             inst->_logger.error("mDNS failed to start");

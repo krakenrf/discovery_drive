@@ -21,6 +21,7 @@
 #include "serial_manager.h"
 #include "wifi_manager.h"
 #include "weather_poller.h"
+#include "net_ports.h"
 
 // =============================================================================
 // CONSTRUCTOR AND INITIALIZATION
@@ -299,7 +300,35 @@ bool SerialManager::processWiFiCommands(const String& input) {
         Serial.println("WiFi credentials cleared. Restarting in hotspot mode...");
         Serial.println("Connect to WiFi network: " + String(apSsid));
         Serial.println("Hotspot password: " + String(apPassword));
-        Serial.println("Then open http://192.168.4.1 and enter new credentials under WiFi Setup.");
+        Serial.println("Then open http://192.168.4.1" + httpPortSuffix(getNetPorts(_preferences).http) +
+                       " and enter new credentials under WiFi Setup.");
+        Serial.flush();
+        delay(1000);
+        ESP.restart();
+        return true;
+    }
+
+    // PORTS_RESET: HTTP and rotctl ports back to the defaults, then restart. Only
+    // touches Preferences and moves nothing, so like WIFI_RESET it is handled
+    // before the null guard and never refused (safe mode / hard stop). Exact
+    // match: no other serial command starts with "PORTS" (the earlier handlers
+    // only take AZ/EL/HOME/STATUS/HARDSTOP/SA/SE/MV_/CAL_ lines).
+    if (input == "PORTS_RESET") {
+        bool httpOk = _preferences.putInt("http_port", DEFAULT_HTTP_PORT) != 0;
+        bool rotctlOk = _preferences.putInt("rotctl_port", DEFAULT_ROTCTL_PORT) != 0;
+        if (!httpOk || !rotctlOk) {
+            _logger.error("PORTS_RESET: saving the default ports failed");
+            Serial.println("Saving the default ports failed - not restarting.");
+            return true;
+        }
+        String hostname = _preferences.getString("hostname", "discoverydrive");
+        _logger.info("Ports reset to the defaults via serial (HTTP " + String(DEFAULT_HTTP_PORT) +
+                     ", rotctl " + String(DEFAULT_ROTCTL_PORT) + ")");
+
+        Serial.println("Ports reset to the defaults: HTTP " + String(DEFAULT_HTTP_PORT) + ", rotctl " +
+                       String(DEFAULT_ROTCTL_PORT) + ". Restarting...");
+        Serial.println("Then open http://" + hostname + ".local or http://<device IP> " +
+                       "(hotspot mode: http://192.168.4.1).");
         Serial.flush();
         delay(1000);
         ESP.restart();
@@ -584,8 +613,13 @@ void SerialManager::printStatusInfo() {
             Serial.println("Hotspot SSID: " + String(_wifiManager->getApSsid()));
         }
     }
-    Serial.println("HTTP Port: " + String(_preferences.getInt("http_port", 80)));
-    Serial.println("Rotctl Port: " + String(_preferences.getInt("rotctl_port", 4533)));
+    NetPorts ports = getNetPorts(_preferences);
+    Serial.println("HTTP Port: " + String(ports.http));
+    Serial.println("Rotctl Port: " + String(ports.rotctl));
+    if (ports.corrected) {
+        Serial.println("Stored ports invalid (HTTP " + String(ports.storedHttp) + ", rotctl " +
+                       String(ports.storedRotctl) + ") - defaults in use, PORTS_RESET clears them");
+    }
     // getString returns "" (not the default) when hotspot mode saved an empty SSID
     String savedSsid = _preferences.getString("wifi_ssid", "");
     Serial.println("Saved WiFi SSID: " + (savedSsid.length() != 0 ? savedSsid : String("(none saved - hotspot mode)")));

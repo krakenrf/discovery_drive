@@ -28,6 +28,7 @@
 
 #include "motor_controller.h"
 #include "logger.h"
+#include "net_ports.h"
 
 class RotctlWifi {
 public:
@@ -44,7 +45,6 @@ public:
 
 private:
     static const unsigned long READ_TIMEOUT = 1000;     // 1 second read timeout
-    static const int DEFAULT_ROTCTL_PORT = 4533;
     
     void handleClientConnection();
     void handleClientCommands();

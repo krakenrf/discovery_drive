@@ -17,6 +17,7 @@
  */
 
 #include "emc_test.h"
+#include "net_ports.h"
 
 #if !EMC_TEST_BUILD
 
@@ -251,10 +252,11 @@ void EmcTestMode::runWebUiForever() {
     _preferences.putBool("wifiDisabled", false);
     _wifiManager.begin();
 
-    _server = new WebServer(_preferences.getInt("http_port", 80));
+    int httpPort = getNetPorts(_preferences).http;
+    _server = new WebServer(httpPort);
     setupRoutes();
     _server->begin();
-    _logger.info("EMC test HTTP server started");
+    _logger.info("EMC test HTTP server started on port " + String(httpPort));
 
     xTaskCreatePinnedToCore(
         WebTask

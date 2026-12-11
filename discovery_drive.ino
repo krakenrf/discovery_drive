@@ -27,6 +27,7 @@
 #include "rotctl_wifi.h"
 #include "logger.h"
 #include "emc_test.h"
+#include "net_ports.h"
 
 #if CONFIG_FREERTOS_UNICORE
 #define ARDUINO_RUNNING_CORE 0
@@ -63,6 +64,15 @@ void PollWeather( void *pvParameters );
 void ProcessSerial( void *pvParameters );
 void ControlMotors( void *pvParameters );
 
+// Once per boot, after logger.begin(): the readers fall back to valid ports
+// (net_ports.h) without logging, so say here when the stored ones were not used
+static void warnIfPortsCorrected() {
+  NetPorts ports = getNetPorts(preferences);
+  if (!ports.corrected) return;
+  logger.warn("Stored ports invalid (HTTP " + String(ports.storedHttp) + ", rotctl " + String(ports.storedRotctl) +
+              ") - using HTTP " + String(ports.http) + ", rotctl " + String(ports.rotctl));
+}
+
 // The setup function runs once when you press reset or power on the board.
 void setup() {
 
@@ -85,6 +95,7 @@ void setup() {
   // continuous CW carrier. Never returns.
   if (emcTestMode.isEnabled()) {
     logger.begin();
+    warnIfPortsCorrected();
     emcTestMode.run();
   }
 
@@ -95,6 +106,7 @@ void setup() {
 
   // Init logger
   logger.begin();
+  warnIfPortsCorrected();
   // Initialize the serial connection
   serialManager.begin();
   serialManager.setWiFiManager(&wifiManager);
