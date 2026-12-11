@@ -1988,19 +1988,32 @@ void MotorSensorController::updateMotorPriority(bool setPointAzUpdated, bool set
             }
         }
 
-        // Execute priority control
+        // An axis that cannot be driven must not hold the turn (sensor hold, sensor
+        // not ready, failed wind-stow axis, latched outside tolerance), or the
+        // other axis would wait for it forever (e.g. EL never stows when AZ's stow
+        // attempt fails). The turn passes on the same tick, before the suppression
+        // below, so the new holder already stops the old one (speed limits below).
+        // It only passes to an axis that wants it: while neither does (e.g. both
+        // blocked: no INA219, low-voltage hold) the holder keeps it, so the axis
+        // chosen by the normalised error still goes first afterwards.
+        bool azActive = setPointState_az && !_isAzMotorLatched.load();
+        bool elActive = setPointState_el && !_isElMotorLatched.load();
+        bool azWants = azActive && !isAxisMotionBlocked(_az);
+        bool elWants = elActive && !isAxisMotionBlocked(_el);
         if (_az_priority) {
-            if (setPointState_az) {
-                setPointState_el = false;
-            } else {
-                _az_priority = false;
-            }
+            if (!azWants && elWants) _az_priority = false;
         } else {
-            if (setPointState_el) {
-                setPointState_az = false;
-            } else {
-                _az_priority = true;
-            }
+            if (!elWants && azWants) _az_priority = true;
+        }
+
+        // Execute priority control: the holder stops the other axis unless it is
+        // done or latched. A holder that is only blocked still does: a block both
+        // axes share (e.g. the low-voltage hold, cleared by the safety task) can end
+        // between here and actuateMotor(), and the two motors must never run together.
+        if (_az_priority) {
+            if (azActive) setPointState_el = false;
+        } else {
+            if (elActive) setPointState_az = false;
         }
     }
 
