@@ -28,6 +28,7 @@
 #include "logger.h"
 #include "emc_test.h"
 #include "net_ports.h"
+#include "storage_status.h"
 
 #if CONFIG_FREERTOS_UNICORE
 #define ARDUINO_RUNNING_CORE 0
@@ -73,19 +74,28 @@ static void warnIfPortsCorrected() {
               ") - using HTTP " + String(ports.http) + ", rotctl " + String(ports.rotctl));
 }
 
+// Once per boot, after logger.begin(): the settings store and the filesystem are
+// opened before Serial and the logger are up, so their failures are logged here
+static void logStorageFailures() {
+  if (!StorageStatus::nvsOk()) {
+    logger.error("Settings storage (NVS) could not be opened - running on defaults, changes will not be saved");
+  }
+  if (!StorageStatus::fsMounted()) {
+    logger.error("Filesystem (LittleFS) could not be mounted or formatted - web page files unavailable, everything else runs normally");
+  }
+}
+
 // The setup function runs once when you press reset or power on the board.
 void setup() {
 
-  // Setup Preferences
-  if (!preferences.begin("dd", false)) {
-    logger.error("Failed to initialize preferences");
-  }
+  // Setup Preferences. Not fatal: on failure the firmware runs on defaults
+  // (logged by logStorageFailures() once the logger is up)
+  StorageStatus::setNvsOk(preferences.begin("dd", false));
 
-  // Initialize LittleFS for images and HTML file
-  if (!LittleFS.begin(true)) {
-    logger.error("Failed to mount LittleFS");
-    return;
-  }
+  // Initialize LittleFS for the web page files (begin(true) formats it if the
+  // mount fails). Not fatal: without it only the web page files are missing and
+  // "/" answers with a built-in fallback page; every task still starts
+  StorageStatus::setFsMounted(LittleFS.begin(true));
 
   // Initialize serial
   Serial.begin(_SERIAL_BAUD);
@@ -96,6 +106,7 @@ void setup() {
   if (emcTestMode.isEnabled()) {
     logger.begin();
     warnIfPortsCorrected();
+    logStorageFailures();
     emcTestMode.run();
   }
 
@@ -107,6 +118,7 @@ void setup() {
   // Init logger
   logger.begin();
   warnIfPortsCorrected();
+  logStorageFailures();
   // Initialize the serial connection
   serialManager.begin();
   serialManager.setWiFiManager(&wifiManager);
@@ -363,9 +375,8 @@ void ReadWiFi(void *pvParameters){
   }
 }
 
-// Does nothing
-// Only reached if setup() returned early (e.g. LittleFS failed to mount);
-// normally the loop task is deleted at the end of setup().
+// Does nothing and is never reached: setup() always ends by deleting the loop
+// task (the EMC test branch never returns). Required by the Arduino core.
 void loop() {
   delay(10000);
 }

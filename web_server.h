@@ -39,6 +39,17 @@
 #include "logger.h"
 #include "weather_poller.h"
 
+// The core WebServer plus hasUpload(). Core 3.3.5 calls a route's upload callback
+// (/fileupdate, /firmware) for any POST to it that is not multipart/form-data, through
+// its raw-body path (RAW_START/WRITE/END), and then there is no upload object:
+// upload() would dereference a null pointer and crash the firmware. The upload
+// callbacks return at once when hasUpload() is false.
+class UploadAwareWebServer : public WebServer {
+public:
+    using WebServer::WebServer;
+    bool hasUpload() const { return (bool)_currentUpload; }
+};
+
 class WebServerManager {
 public:
     // Constructor
@@ -62,7 +73,7 @@ public:
     void setLoginPassword(const char* loginPassword);
 
     // Public members
-    WebServer* server = nullptr;
+    UploadAwareWebServer* server = nullptr;
     const char* firmwareVersion = "unknown";
     char wifi_ssid[33] = "";
     char wifi_password[65] = "";
@@ -88,6 +99,11 @@ private:
     bool _firmwareUpdateSuccess = false;
     char _firmwareUpdateError[128] = "";
 
+    // Web-file upload result (/fileupdate reply), same pattern: set by
+    // handleFileUpload(), cleared at each upload start and after each reply
+    bool _fileUploadSuccess = false;
+    char _fileUploadError[128] = "";
+
     // Thread synchronization
     SemaphoreHandle_t _fileMutex = NULL;
     SemaphoreHandle_t _loginUserMutex = NULL;
@@ -112,7 +128,9 @@ private:
     void sendOTAResponse(const String& message, bool success = true);
     
     // Utility methods for file handling and HTML generation
-    void verifyUploadedFile(const String& filename, size_t expectedSize);
+    bool streamStaticFile(const String& filePath, const String& contentType);
+    void sendFallbackPage();
+    bool verifyUploadedFile(const String& filename, size_t expectedSize);
     String generateOTAUploadHTML();
     String generateUploadJavaScript();
     String generateProgressBarHTML();

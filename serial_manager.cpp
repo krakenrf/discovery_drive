@@ -22,6 +22,7 @@
 #include "wifi_manager.h"
 #include "weather_poller.h"
 #include "net_ports.h"
+#include "storage_status.h"
 
 // =============================================================================
 // CONSTRUCTOR AND INITIALIZATION
@@ -567,6 +568,8 @@ void SerialManager::printStatusInfo() {
     Serial.println("Hall AZ Sensor Ready: " + String(_motorSensorCtrl.azSensorReady ? "TRUE" : "FALSE"));
     Serial.println("Hall EL Sensor Ready: " + String(_motorSensorCtrl.elSensorReady ? "TRUE" : "FALSE"));
     Serial.println("INA219 Available: " + String(_motorSensorCtrl.isIna219Available() ? "TRUE" : "FALSE"));
+    Serial.println("Filesystem: " + String(StorageStatus::fsMounted() ? "OK" : "MOUNT FAILED"));
+    Serial.println("Settings Storage: " + String(StorageStatus::nvsOk() ? "OK" : "FAILED"));
     Serial.println("Free Heap: " + String(ESP.getFreeHeap()) + " bytes");
     Serial.println("Min Free Heap Since Boot: " + String(ESP.getMinFreeHeap()) + " bytes");
     Serial.println("Largest Free Heap Block: " + String(ESP.getMaxAllocHeap()) + " bytes");

@@ -19,6 +19,7 @@
 #include "web_server.h"
 #include "emc_test.h"  // EMC_TEST_BUILD
 #include "net_ports.h"
+#include "storage_status.h"
 
 // Rounding helpers — control JSON precision without String heap allocations
 static inline float r2(float v) { return roundf(v * 100.0f) / 100.0f; }
@@ -41,7 +42,7 @@ WebServerManager::WebServerManager(Preferences& prefs, MotorSensorController& mo
 
 void WebServerManager::begin() {
     int httpPort = getNetPorts(preferences).http;
-    server = new WebServer(httpPort);
+    server = new UploadAwareWebServer(httpPort);
 
     // Data replies are not stored by the browser: "Cache-Control: no-store" on every
     // GET reply except the page ("/") and its static files, which keep their own
@@ -131,7 +132,8 @@ void WebServerManager::setupMainPageRoutes() {
 
         // Stream HTML directly from LittleFS — no ~40KB heap allocation.
         // Checkbox states are synced by JavaScript via /config and /status.
-        handleStaticFile("/index.html", "text/html");
+        // Filesystem not mounted or /index.html missing: the built-in fallback page.
+        if (!streamStaticFile("/index.html", "text/html")) sendFallbackPage();
     });
 
     // OTA Update routes
@@ -962,6 +964,8 @@ void WebServerManager::setupAPIRoutes() {
         doc["azSensorReady"] = (int)msc.azSensorReady.load();
         doc["elSensorReady"] = (int)msc.elSensorReady.load();
         doc["ina219Available"] = (int)ina219Manager.isSensorAvailable();
+        doc["fsMounted"] = (int)StorageStatus::fsMounted();   // LittleFS (web page files)
+        doc["nvsOk"] = (int)StorageStatus::nvsOk();           // settings store opened at boot
         // Heap statistics (bytes)
         doc["freeHeap"] = ESP.getFreeHeap();
         doc["minFreeHeap"] = ESP.getMinFreeHeap();     // low-water mark since boot
@@ -1217,19 +1221,41 @@ void WebServerManager::setupDebugRoutes() {
 void WebServerManager::setupFileUploadRoute() {
     server->on("/fileupdate", HTTP_POST, 
         [this]() {
-            String html = "<!DOCTYPE html><html><head><title>Upload Complete</title>";
-            html += "<style>body{font-family:Arial;margin:40px;text-align:center;}";
-            html += ".success{background:#d4edda;color:#155724;padding:20px;border-radius:5px;margin:20px 0;}";
-            html += ".error{background:#f8d7da;color:#721c24;padding:20px;border-radius:5px;margin:20px 0;}";
-            html += "button{background:#4CAF50;color:white;padding:10px 20px;border:none;border-radius:5px;cursor:pointer;margin:10px;}";
-            html += "button:hover{background:#45a049;}</style></head><body>";
-            html += "<h1>Upload Complete</h1>";
-            html += "<div class='success'>File uploaded successfully!</div>";
-            html += "<button onclick=\"window.location.href='/ota'\">Upload Another</button>";
-            html += "<button onclick=\"window.location.href='/'\">Home</button>";
-            html += "</body></html>";
-            
-            server->send(200, "text/html", html);
+            // 200 only when handleFileUpload() wrote the file and checked its size;
+            // otherwise 400 with the reason (shown by the update page)
+            if (_fileUploadSuccess) {
+                String html = "<!DOCTYPE html><html><head><title>Upload Complete</title>";
+                html += "<style>body{font-family:Arial;margin:40px;text-align:center;}";
+                html += ".success{background:#d4edda;color:#155724;padding:20px;border-radius:5px;margin:20px 0;}";
+                html += ".error{background:#f8d7da;color:#721c24;padding:20px;border-radius:5px;margin:20px 0;}";
+                html += "button{background:#4CAF50;color:white;padding:10px 20px;border:none;border-radius:5px;cursor:pointer;margin:10px;}";
+                html += "button:hover{background:#45a049;}</style></head><body>";
+                html += "<h1>Upload Complete</h1>";
+                html += "<div class='success'>File uploaded successfully!</div>";
+                html += "<button onclick=\"window.location.href='/ota'\">Upload Another</button>";
+                html += "<button onclick=\"window.location.href='/'\">Home</button>";
+                html += "</body></html>";
+
+                server->send(200, "text/html", html);
+            } else {
+                // No reason: the request had no file part, so the upload handler never ran
+                const char* reason = (_fileUploadError[0] != '\0') ? _fileUploadError : "No file received.";
+                String html = "<!DOCTYPE html><html><head><title>Upload Failed</title>";
+                html += "<style>body{font-family:Arial;margin:40px;text-align:center;}";
+                html += ".error{background:#f8d7da;color:#721c24;padding:20px;border-radius:5px;margin:20px 0;}";
+                html += "button{background:#4CAF50;color:white;padding:10px 20px;border:none;border-radius:5px;cursor:pointer;margin:10px;}";
+                html += "button:hover{background:#45a049;}</style></head><body>";
+                html += "<h1>Upload Failed</h1>";
+                html += "<div class='error'>" + String(reason) + "</div>";
+                html += "<button onclick=\"window.location.href='/ota'\">Upload Another</button>";
+                html += "<button onclick=\"window.location.href='/'\">Home</button>";
+                html += "</body></html>";
+
+                server->send(400, "text/html", html);
+            }
+            // A later POST without a file must not report this upload's result
+            _fileUploadSuccess = false;
+            _fileUploadError[0] = '\0';
         }, 
         [this]() {
             handleFileUpload();
@@ -1260,12 +1286,16 @@ void WebServerManager::setupFirmwareUploadRoute() {
                 html += "button{background:#4CAF50;color:white;padding:10px 20px;border:none;border-radius:5px;cursor:pointer;font-size:16px;margin:10px;}";
                 html += "button:hover{background:#45a049;}</style></head><body>";
                 html += "<h1>Firmware Update Failed</h1>";
-                html += "<div class='error'>" + String(_firmwareUpdateError) + "</div>";
+                // No reason: the request had no file part, so the upload handler never ran
+                const char* reason = (_firmwareUpdateError[0] != '\0') ? _firmwareUpdateError : "No firmware file received.";
+                html += "<div class='error'>" + String(reason) + "</div>";
                 html += "<button onclick=\"window.location.href='/ota'\">Try Again</button>";
                 html += "<button onclick=\"window.location.href='/'\">Back to Main</button>";
                 html += "</body></html>";
 
                 server->send(400, "text/html", html);
+                // A later POST without a file must not report this failure
+                _firmwareUpdateError[0] = '\0';
             }
         },
         [this]() {
@@ -1293,6 +1323,9 @@ void WebServerManager::handleOTAUpload() {
 }
 
 void WebServerManager::handleFileUpload() {
+    // Not a multipart file upload (raw-body path, no upload object - see
+    // UploadAwareWebServer): nothing to do; the reply is then "No file received."
+    if (!server->hasUpload()) return;
     HTTPUpload& upload = server->upload();
     
     // Group all state into a struct for cleaner management
@@ -1300,6 +1333,7 @@ void WebServerManager::handleFileUpload() {
         String filename;
         File file;
         bool success;
+        bool opened;    // this upload's open("w") succeeded, i.e. it truncated the file
         size_t bytesWritten;
         bool mutexHeld;
         unsigned long startTime;
@@ -1311,6 +1345,7 @@ void WebServerManager::handleFileUpload() {
             filename = "";
             file = File();
             success = false;
+            opened = false;
             bytesWritten = 0;
             mutexHeld = false;
             startTime = 0;
@@ -1340,6 +1375,11 @@ void WebServerManager::handleFileUpload() {
 
     if (upload.status == UPLOAD_FILE_START) {
         _logger.info("Starting upload: " + String(upload.filename.c_str()));
+
+        // New result for the /fileupdate reply; every failure below records a
+        // reason (fixed text, it goes into HTML)
+        _fileUploadSuccess = false;
+        _fileUploadError[0] = '\0';
         
         // Clean up any previous incomplete upload
         if (state.file) {
@@ -1357,7 +1397,24 @@ void WebServerManager::handleFileUpload() {
         
         if (!isValidUpdateFile(upload.filename)) {
             _logger.error("Invalid file type: " + upload.filename);
+            safeCopy(_fileUploadError, "Invalid filename. Allowed: index.html, script.js, styles.css, Logo-Circle-Cream.png",
+                     sizeof(_fileUploadError));
             return;
+        }
+
+        // Filesystem not mounted (boot mount failed): try once more for this upload,
+        // formatting it if the mount fails. On failure nothing is opened and the
+        // upload fails like any other (error logged, nothing written).
+        if (!StorageStatus::fsMounted()) {
+            if (LittleFS.begin(true)) {
+                StorageStatus::setFsMounted(true);
+                _logger.info("Filesystem (LittleFS) mounted on upload retry");
+            } else {
+                _logger.error("Cannot store " + upload.filename +
+                              " - filesystem (LittleFS) could not be mounted or formatted");
+                safeCopy(_fileUploadError, "The filesystem could not be mounted or formatted.", sizeof(_fileUploadError));
+                return;
+            }
         }
         
         String filepath = "/" + upload.filename;
@@ -1369,18 +1426,24 @@ void WebServerManager::handleFileUpload() {
             if (state.file) {
                 _logger.debug("File opened for writing: " + filepath);
                 state.success = true;
+                state.opened = true;
             } else {
                 _logger.error("Cannot open file: " + filepath);
+                safeCopy(_fileUploadError, "Cannot open the file for writing.", sizeof(_fileUploadError));
                 xSemaphoreGive(_fileMutex);
                 state.mutexHeld = false;
             }
         } else {
             _logger.error("Cannot acquire file mutex (timeout)");
+            safeCopy(_fileUploadError, "The filesystem is busy. Nothing was changed - try again.", sizeof(_fileUploadError));
         }
         
     } else if (upload.status == UPLOAD_FILE_WRITE) {
-        // Update activity timestamp
+        // Update activity timestamp (before the early return, so the stale check sees activity)
         state.startTime = millis();
+
+        // Already failed (reason recorded): drop the rest of the data quietly
+        if (_fileUploadError[0] != '\0') return;
         
         _logger.debug("Writing " + String(upload.currentSize) + " bytes (total: " + 
                      String(state.bytesWritten + upload.currentSize) + ")");
@@ -1388,6 +1451,7 @@ void WebServerManager::handleFileUpload() {
         // Check file size limit
         if (state.bytesWritten + upload.currentSize > MAX_UPLOAD_SIZE) {
             _logger.error("File too large - exceeds " + String(MAX_UPLOAD_SIZE) + " byte limit");
+            safeCopy(_fileUploadError, "File too large. Maximum size is 3MB.", sizeof(_fileUploadError));
             state.success = false;
             
             // Clean up immediately
@@ -1395,6 +1459,7 @@ void WebServerManager::handleFileUpload() {
                 state.file.close();
                 state.file = File();
                 LittleFS.remove("/" + state.filename);  // Delete partial file
+                state.opened = false;                   // already removed
             }
             if (state.mutexHeld && _fileMutex != NULL) {
                 xSemaphoreGive(_fileMutex);
@@ -1408,12 +1473,15 @@ void WebServerManager::handleFileUpload() {
             if (written != upload.currentSize) {
                 _logger.error("Write failed - expected " + String(upload.currentSize) + 
                              ", wrote " + String(written));
+                safeCopy(_fileUploadError, "Write failed - the filesystem is probably full. The previous copy of this file is gone.",
+                         sizeof(_fileUploadError));
                 state.success = false;
             } else {
                 state.bytesWritten += written;
             }
         } else if (!state.file) {
             _logger.error("File handle invalid during write");
+            safeCopy(_fileUploadError, "Upload failed - file not open.", sizeof(_fileUploadError));
             state.success = false;
         }
         
@@ -1434,15 +1502,33 @@ void WebServerManager::handleFileUpload() {
             state.mutexHeld = false;
         }
         
-        // Verify and log result
-        if (state.success && state.bytesWritten > 0) {
+        // Success needs the data written, no recorded error and the size on the device
+        // checked: LittleFS can lose the last block at close when it is full, and
+        // File::close() reports nothing
+        if (_fileUploadError[0] == '\0' && state.bytesWritten == 0) {
+            // open("w") has already truncated the file, and it is removed below
+            safeCopy(_fileUploadError, state.opened ? "No data received. The previous copy of this file is gone."
+                                                    : "No data received.", sizeof(_fileUploadError));
+        }
+        if (_fileUploadError[0] == '\0' && state.success && !verifyUploadedFile(state.filename, state.bytesWritten)) {
+            safeCopy(_fileUploadError, "The file is incomplete on the device - the filesystem is probably full. "
+                                       "The previous copy of this file is gone.", sizeof(_fileUploadError));
+        }
+        bool uploadOk = state.success && state.bytesWritten > 0 && _fileUploadError[0] == '\0';
+        if (!uploadOk && _fileUploadError[0] == '\0') {
+            safeCopy(_fileUploadError, "Upload failed.", sizeof(_fileUploadError));  // not expected: every failure records a reason
+        }
+
+        if (uploadOk) {
             _logger.info("File uploaded: " + state.filename + " (" + 
                         String(state.bytesWritten) + " bytes)");
-            verifyUploadedFile(state.filename, state.bytesWritten);
+            _fileUploadSuccess = true;
         } else {
-            _logger.error("Upload failed: " + state.filename);
-            // Clean up failed upload file
-            LittleFS.remove("/" + state.filename);
+            _logger.error("Upload failed: " + state.filename + " - " + String(_fileUploadError));
+            // Remove only a file this upload opened (and so truncated). A refused upload
+            // (bad name, busy, no filesystem, open failed) never touched the file on the
+            // device, so it is left as it is.
+            if (state.opened && StorageStatus::fsMounted()) LittleFS.remove("/" + state.filename);
         }
         
         // Reset state for next upload
@@ -1463,6 +1549,11 @@ void WebServerManager::handleFileUpload() {
             xSemaphoreGive(_fileMutex);
             state.mutexHeld = false;
         }
+
+        // The core sends no reply to an aborted upload (the request is dropped, the
+        // /fileupdate handler does not run), so no result is kept for a later request
+        _fileUploadSuccess = false;
+        _fileUploadError[0] = '\0';
         
         // Reset state
         state.reset();
@@ -1470,6 +1561,9 @@ void WebServerManager::handleFileUpload() {
 }
 
 void WebServerManager::handleFirmwareUpload() {
+    // Not a multipart file upload (raw-body path, no upload object - see
+    // UploadAwareWebServer): nothing to do; the reply is then "No firmware file received."
+    if (!server->hasUpload()) return;
     HTTPUpload& upload = server->upload();
 
     static bool updateStarted = false;
@@ -1694,21 +1788,54 @@ String WebServerManager::createRestartResponse(const String& title, const String
 }
 
 void WebServerManager::handleStaticFile(const String& filePath, const String& contentType) {
-    if (xSemaphoreTake(_fileMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        File file = LittleFS.open(filePath, "r");
-        if (file) {
-            server->streamFile(file, contentType);
-            file.close();
-        } else {
-            server->send(404, "text/plain", "File not found: " + filePath);
-        }
-        xSemaphoreGive(_fileMutex);
-    } else {
-        server->send(503, "text/plain", "Server busy");
+    if (!streamStaticFile(filePath, contentType)) {
+        server->send(404, "text/plain", "File not found: " + filePath);
     }
 }
 
+// Streams a file from LittleFS. Returns false, having sent nothing, if the file
+// cannot be served (filesystem not mounted - LittleFS is then not touched at all -
+// or file missing); the caller answers. A busy file mutex is answered here (503).
+bool WebServerManager::streamStaticFile(const String& filePath, const String& contentType) {
+    if (!StorageStatus::fsMounted()) return false;
+    if (xSemaphoreTake(_fileMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        server->send(503, "text/plain", "Server busy");
+        return true;
+    }
+    File file = LittleFS.open(filePath, "r");
+    bool found = (bool)file;
+    if (found) {
+        server->streamFile(file, contentType);
+        file.close();
+    }
+    xSemaphoreGive(_fileMutex);
+    return found;
+}
+
+// "/" when the dashboard cannot be served from LittleFS. Built into the firmware
+// (no other files, no polling). 200 so every browser shows it as a normal page;
+// no-store (the middleware skips "/") so the dashboard is back on the first
+// reload once the files are. STOP is the dashboard's call: POST /stopMotors.
+static const char FALLBACK_PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Discovery Drive</title>
+<style>body{font-family:Arial,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;line-height:1.5}button{background:#d32f2f;color:#fff;border:0;border-radius:6px;padding:12px 40px;font-size:1.2em}</style>
+</head><body>
+<h1>Web page files missing</h1>
+<p>The web page files are missing, or the filesystem could not be mounted. The rotator itself is running: rotctl, serial, safety and wind stow work as normal.</p>
+<p><button onclick="stp()">STOP</button> <span id="m"></span></p>
+<p>Upload index.html, script.js, styles.css and Logo-Circle-Cream.png on the <a href="/ota">update page</a>, then reload this page.</p>
+<script>function stp(){var m=document.getElementById('m');fetch('/stopMotors',{method:'POST'}).then(function(r){m.textContent=r.ok?'Stop sent':'Stop failed ('+r.status+')'},function(){m.textContent='No reply'})}</script>
+</body></html>
+)rawliteral";
+
+void WebServerManager::sendFallbackPage() {
+    server->sendHeader("Cache-Control", "no-store");
+    server->send_P(200, "text/html", FALLBACK_PAGE);
+}
+
 String WebServerManager::loadIndexHTML() {
+    if (!StorageStatus::fsMounted()) return "";
     if (xSemaphoreTake(_fileMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         File file = LittleFS.open("/index.html", "r");
         if (!file) {
@@ -1735,19 +1862,31 @@ String WebServerManager::loadIndexHTML() {
     return "";
 }
 
-void WebServerManager::verifyUploadedFile(const String& filename, size_t expectedSize) {
-    if (xSemaphoreTake(_fileMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        File verifyFile = LittleFS.open("/" + filename, "r");
-        if (verifyFile) {
-            size_t fileSize = verifyFile.size();
-            verifyFile.close();
-            _logger.debug("File verification - size on disk: " + String(fileSize) + " bytes");
-            if (fileSize != expectedSize) {
-                _logger.warn("File size mismatch - expected " + String(expectedSize) + ", got " + String(fileSize));
-            }
-        }
-        xSemaphoreGive(_fileMutex);
+// After an upload: false only when the file is missing or its size on the device
+// differs from what was written. If the file mutex is busy the check is skipped
+// (WARN) and the upload counts as good.
+bool WebServerManager::verifyUploadedFile(const String& filename, size_t expectedSize) {
+    if (!StorageStatus::fsMounted()) return false;   // only reached after a write, so mounted
+    if (xSemaphoreTake(_fileMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        _logger.warn("File verification - " + filename + " could not be verified (file system busy)");
+        return true;
     }
+    bool ok = false;
+    File verifyFile = LittleFS.open("/" + filename, "r");
+    if (verifyFile) {
+        size_t fileSize = verifyFile.size();
+        verifyFile.close();
+        _logger.debug("File verification - size on disk: " + String(fileSize) + " bytes");
+        if (fileSize != expectedSize) {
+            _logger.warn("File size mismatch - expected " + String(expectedSize) + ", got " + String(fileSize));
+        } else {
+            ok = true;
+        }
+    } else {
+        _logger.warn("File verification - " + filename + " not found after upload");
+    }
+    xSemaphoreGive(_fileMutex);
+    return ok;
 }
 
 String WebServerManager::generateOTAUploadHTML() {
@@ -1878,7 +2017,12 @@ String WebServerManager::generateUploadJavaScript() {
            "        setTimeout(function() { window.location.href = '/ota'; }, 2000);"
            "      }"
            "    } else {"
-           "      statusDiv.innerHTML = 'Upload failed. Please try again.';"
+           "      var m = 'Upload failed. Please try again.';"
+           "      try {"
+           "        var e = new DOMParser().parseFromString(xhr.responseText, 'text/html').querySelector('.error');"
+           "        if (e && e.textContent) m = 'Upload failed: ' + e.textContent;"
+           "      } catch (x) {}"
+           "      statusDiv.textContent = m;"
            "      statusDiv.className = 'upload-status status-error';"
            "      submitBtn.disabled = false;"
            "      submitBtn.innerHTML = isRegular ? 'Upload File' : 'Upload Firmware';"
