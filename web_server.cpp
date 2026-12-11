@@ -58,6 +58,19 @@ void WebServerManager::begin() {
         return next();
     });
 
+    // The web login gate: when a login is set, every request needs it - all routes,
+    // the static files and unknown paths alike. Added after the no-store middleware,
+    // so a 401 to a GET carries no-store too. Ordinary 401s are not logged (a browser's
+    // first request never has credentials). Uploads are also checked in their upload
+    // callbacks, which the core runs while it parses the body, before this chain.
+    server->addMiddleware([this](WebServer& srv, Middleware::Callback next) {
+        if (!isRequestAuthorized()) {
+            srv.requestAuthentication();   // 401, basic auth; the route handler does not run
+            return false;
+        }
+        return next();
+    });
+
     safeCopy(wifi_ssid, preferences.getString("wifi_ssid", "").c_str(), sizeof(wifi_ssid));
     safeCopy(wifi_password, preferences.getString("wifi_password", "").c_str(), sizeof(wifi_password));
     safeCopy(_loginUser, preferences.getString("loginUser", "").c_str(), sizeof(_loginUser));
@@ -119,17 +132,8 @@ void WebServerManager::setupStaticRoutes() {
 }
 
 void WebServerManager::setupMainPageRoutes() {
-    // Main page route with authentication
+    // Main page route (the login is checked by the gate middleware in begin())
     server->on("/", HTTP_GET, [this]() {
-        const char* loginUser = getLoginUser();
-        const char* loginPassword = getLoginPassword();
-
-        if (_loginRequired && loginUser[0] != '\0' && loginPassword[0] != '\0') {
-            if (!server->authenticate(loginUser, loginPassword)) {
-                return server->requestAuthentication();
-            }
-        }
-
         // Stream HTML directly from LittleFS — no ~40KB heap allocation.
         // Checkbox states are synced by JavaScript via /config and /status.
         // Filesystem not mounted or /index.html missing: the built-in fallback page.
@@ -467,19 +471,63 @@ void WebServerManager::setupMotorControlRoutes() {
 
 void WebServerManager::setupConfigurationRoutes() {
     server->on("/setPassword", HTTP_POST, [this]() {
-        if (server->hasArg("loginUser")) {
-            String loginUser = server->arg("loginUser");
-            setLoginUser(loginUser.c_str());
-            preferences.putString("loginUser", loginUser);
+        // Every web request needs the login once it is set, so a mistake here locks the
+        // web interface until serial RESET_WEB_PW: everything is checked before anything
+        // is saved, and nothing changes on a 400. Both blank = login off.
+        if (!server->hasArg("loginUser") || !server->hasArg("loginPassword")) {
+            server->send(400, "text/plain", "Both the username and the password field are required");
+            return;
+        }
+        String newUser = server->arg("loginUser");
+        String newPass = server->arg("loginPassword");
+        if (newUser.isEmpty() != newPass.isEmpty()) {
+            server->send(400, "text/plain", "Enter both a username and a password, or leave both blank to disable the login");
+            return;
+        }
+        if (newUser.indexOf(':') >= 0) {   // basic auth splits user and password at the first ':'
+            server->send(400, "text/plain", "The username must not contain ':'");
+            return;
+        }
+        if (newUser.length() > sizeof(_loginUser) - 1) {
+            server->send(400, "text/plain", "The username is too long (at most 32 bytes)");
+            return;
+        }
+        if (newPass.length() > sizeof(_loginPassword) - 1) {
+            server->send(400, "text/plain", "The password is too long (at most 64 bytes)");
+            return;
         }
 
-        if (server->hasArg("loginPassword")) {
-            String loginPassword = server->arg("loginPassword");
-            setLoginPassword(loginPassword.c_str());
-            preferences.putString("loginPassword", loginPassword);
+        // putString() returns the length written, which is 0 for an empty string even
+        // when it worked, so the result is checked by reading both keys back. On a
+        // failure the previous pair is written back. Either way the login in use is
+        // then set from what is stored, so it is the same after a restart.
+        String oldUser = preferences.getString("loginUser", "");
+        String oldPass = preferences.getString("loginPassword", "");
+        preferences.putString("loginUser", newUser);
+        preferences.putString("loginPassword", newPass);
+        bool saved = preferences.getString("loginUser", "") == newUser &&
+                     preferences.getString("loginPassword", "") == newPass;
+        if (!saved) {
+            preferences.putString("loginUser", oldUser);
+            preferences.putString("loginPassword", oldPass);
         }
+        String storedUser = preferences.getString("loginUser", "");
+        String storedPass = preferences.getString("loginPassword", "");
+        setLoginUser(storedUser.c_str());
+        setLoginPassword(storedPass.c_str());
 
-        server->send(204);
+        if (!saved) {
+            bool unchanged = (storedUser == oldUser && storedPass == oldPass);
+            _logger.error(String("Web login: saving failed - ") +
+                          (unchanged ? "the previous login is kept" : "the stored login may be incomplete"));
+            server->send(500, "text/plain", unchanged ? "Saving the login failed - the login was not changed"
+                                                      : "Saving the login failed - serial RESET_WEB_PW clears the login");
+            return;
+        }
+        _logger.info(newUser.isEmpty() ? "Web login disabled" : "Web login set");
+        // The browser goes to the main page, which asks for the new login once
+        server->sendHeader("Location", "/");
+        server->send(303);
     });
 
     server->on("/setWiFi", HTTP_POST, [this]() {
@@ -1123,8 +1171,7 @@ void WebServerManager::setupAPIRoutes() {
         // Authentication (NVS reads)
         doc["loginUser"] = preferences.getString("loginUser", "");
         bool hasAuth = (preferences.getString("loginUser", "").length() != 0 &&
-                        preferences.getString("loginPassword", "").length() != 0 &&
-                        _loginRequired);
+                        preferences.getString("loginPassword", "").length() != 0);
         doc["passwordStatus"] = hasAuth ? "True" : "False";
 
         // Motor speed configuration
@@ -1309,15 +1356,7 @@ void WebServerManager::setupFirmwareUploadRoute() {
 // =============================================================================
 
 void WebServerManager::handleOTAUpload() {
-    const char* loginUser = getLoginUser();
-    const char* loginPassword = getLoginPassword();
-
-    if (_loginRequired && loginUser[0] != '\0' && loginPassword[0] != '\0') {
-        if (!server->authenticate(loginUser, loginPassword)) {
-            return server->requestAuthentication();
-        }
-    }
-
+    // The login is checked by the gate middleware in begin()
     String html = generateOTAUploadHTML();
     server->send(200, "text/html", html);
 }
@@ -1327,6 +1366,21 @@ void WebServerManager::handleFileUpload() {
     // UploadAwareWebServer): nothing to do; the reply is then "No file received."
     if (!server->hasUpload()) return;
     HTTPUpload& upload = server->upload();
+
+    // Login: checked here as well, because the core runs this callback while it
+    // parses the body, before the gate middleware answers 401. A refused upload
+    // opens, writes and removes nothing, keeps no result, and the rest of its
+    // callbacks (chunks, end, abort) are ignored.
+    static bool refused = false;
+    if (upload.status == UPLOAD_FILE_START) {
+        refused = !isRequestAuthorized();
+        if (refused) {
+            _logger.warn("Upload refused - login required (/fileupdate)");
+            _fileUploadSuccess = false;
+            _fileUploadError[0] = '\0';
+        }
+    }
+    if (refused) return;
     
     // Group all state into a struct for cleaner management
     struct UploadState {
@@ -1566,6 +1620,20 @@ void WebServerManager::handleFirmwareUpload() {
     if (!server->hasUpload()) return;
     HTTPUpload& upload = server->upload();
 
+    // Login: checked here as well, because the core runs this callback while it
+    // parses the body, before the gate middleware answers 401. A refused upload never
+    // starts an update, keeps no result, and the rest of its callbacks are ignored.
+    static bool refused = false;
+    if (upload.status == UPLOAD_FILE_START) {
+        refused = !isRequestAuthorized();
+        if (refused) {
+            _logger.warn("Upload refused - login required (/firmware)");
+            _firmwareUpdateSuccess = false;
+            _firmwareUpdateError[0] = '\0';
+        }
+    }
+    if (refused) return;
+
     static bool updateStarted = false;
     static size_t totalSize = 0;
     static const size_t MAX_FIRMWARE_SIZE = 3 * 1024 * 1024; // 3MB limit
@@ -1711,6 +1779,21 @@ bool WebServerManager::refuseIfHardStop(const char* what) {
     msc.noteHardStopRefusal(what);
     server->send(409, "text/plain", "HARD STOP is on - release it to move the dish");
     return true;
+}
+
+// The login is on only when both a username and a password are set. Read under the
+// login mutex; if that cannot be taken the request is refused (never let through).
+bool WebServerManager::isRequestAuthorized() {
+    char user[sizeof(_loginUser)];
+    char pass[sizeof(_loginPassword)];
+    if (_loginUserMutex == NULL || xSemaphoreTake(_loginUserMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return false;
+    }
+    safeCopy(user, _loginUser, sizeof(user));
+    safeCopy(pass, _loginPassword, sizeof(pass));
+    xSemaphoreGive(_loginUserMutex);
+    if (user[0] == '\0' || pass[0] == '\0') return true;   // login off
+    return server->authenticate(user, pass);
 }
 
 // Last step of a handler that restarts the device, called after its reply has been
@@ -2067,11 +2150,13 @@ const char* WebServerManager::getLoginUser() {
     return buf;
 }
 
-void WebServerManager::setLoginUser(const char* loginUser) {
+bool WebServerManager::setLoginUser(const char* loginUser) {
     if (_loginUserMutex != NULL && xSemaphoreTake(_loginUserMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         safeCopy(_loginUser, loginUser, sizeof(_loginUser));
         xSemaphoreGive(_loginUserMutex);
+        return true;
     }
+    return false;
 }
 
 const char* WebServerManager::getLoginPassword() {
@@ -2083,10 +2168,12 @@ const char* WebServerManager::getLoginPassword() {
     return buf;
 }
 
-void WebServerManager::setLoginPassword(const char* loginPassword) {
+bool WebServerManager::setLoginPassword(const char* loginPassword) {
     if (_loginUserMutex != NULL && xSemaphoreTake(_loginUserMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         safeCopy(_loginPassword, loginPassword, sizeof(_loginPassword));
         xSemaphoreGive(_loginUserMutex);
+        return true;
     }
+    return false;
 }
 

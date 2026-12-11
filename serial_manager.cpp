@@ -21,6 +21,7 @@
 #include "serial_manager.h"
 #include "wifi_manager.h"
 #include "weather_poller.h"
+#include "web_server.h"
 #include "net_ports.h"
 #include "storage_status.h"
 
@@ -286,6 +287,10 @@ void SerialManager::setWeatherPoller(WeatherPoller* wp) {
     _weatherPoller = wp;
 }
 
+void SerialManager::setWebServerManager(WebServerManager* ws) {
+    _webServerManager = ws;
+}
+
 bool SerialManager::processWiFiCommands(const String& input) {
     // WIFI_RESET only touches Preferences, so it is handled before the
     // _wifiManager null guard. Its prefix does not overlap WIFI_ON*/WIFI_OFF*.
@@ -369,7 +374,17 @@ bool SerialManager::processSystemCommands() {
     if (_inputString.startsWith("RESET_WEB_PW")) {
         _preferences.putString("loginUser", "");
         _preferences.putString("loginPassword", "");
+        // Also clear the login the web server is using, so it is off at once (the
+        // setters take the login mutex, which the web task's login check also takes;
+        // a request between the two calls sees one blank field, i.e. login off too)
+        bool live = _webServerManager != nullptr &&
+                    _webServerManager->setLoginUser("") && _webServerManager->setLoginPassword("");
         _logger.info("Web Interface Password Reset!");
+        if (live) {
+            Serial.println("Web login cleared - the web interface is open now, no login needed");
+        } else {
+            Serial.println("Web login cleared from storage - restart the device for it to take effect");
+        }
         updateSerialActivity();
         return true;
     }

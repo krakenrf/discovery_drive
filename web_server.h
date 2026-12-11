@@ -68,9 +68,11 @@ public:
 
     // Authentication getters and setters
     const char* getLoginUser();
-    void setLoginUser(const char* loginUser);
+    // Setters return false if the login mutex could not be taken (nothing changed);
+    // safe from any task (serial RESET_WEB_PW uses them)
+    bool setLoginUser(const char* loginUser);
     const char* getLoginPassword();
-    void setLoginPassword(const char* loginPassword);
+    bool setLoginPassword(const char* loginPassword);
 
     // Public members
     UploadAwareWebServer* server = nullptr;
@@ -90,8 +92,7 @@ private:
     Logger& _logger;
     WeatherPoller& weatherPoller;
 
-    // Authentication configuration
-    bool _loginRequired = true;
+    // Authentication configuration (the login is on only when both are set)
     char _loginUser[33] = "";
     char _loginPassword[65] = "";
 
@@ -137,6 +138,9 @@ private:
     bool parseFloat(const String& str, float& outValue);
     // Sends 409 and returns true while the hard stop is latched (motion requests)
     bool refuseIfHardStop(const char* what);
+    // The web login check for the current request: true when the login is off
+    // (username or password blank) or the request carries the right credentials
+    bool isRequestAuthorized();
     // End of a handler that restarts: closes its connection and the listening
     // socket (no connection left waiting for a reply), waits 1 s, restarts
     void restartAfterResponse();

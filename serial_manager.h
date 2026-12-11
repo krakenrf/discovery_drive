@@ -29,6 +29,7 @@
 
 class WiFiManager;
 class WeatherPoller;
+class WebServerManager;  // web_server.h includes this header, so only declared here
 
 class SerialManager {
 public:
@@ -40,6 +41,7 @@ public:
     void runSerialLoop();
     void setWiFiManager(WiFiManager* wm);
     void setWeatherPoller(WeatherPoller* wp);
+    void setWebServerManager(WebServerManager* ws);   // for RESET_WEB_PW (live login clear)
 
     // Public state variables
     std::atomic<bool> serialActive = false;
@@ -51,6 +53,7 @@ private:
     Logger& _logger;
     WiFiManager* _wifiManager = nullptr;
     WeatherPoller* _weatherPoller = nullptr;
+    WebServerManager* _webServerManager = nullptr;
 
     // Core functionality helpers
     void readSerialInput();
