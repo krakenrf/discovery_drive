@@ -374,8 +374,13 @@ bool SerialManager::processSystemCommands() {
     }
     
     if (_inputString.startsWith("PLAY_ODE")) {
+        // Enters cal mode and drives the AZ motor: refused like MV_AZ (hard stop, then safe mode)
         if (!refuseIfHardStop("PLAY_ODE")) {
-            _motorSensorCtrl.playOdeToJoy();
+            if (_motorSensorCtrl.isSafeMode()) {
+                Serial.println("SAFE MODE - command blocked");
+            } else {
+                _motorSensorCtrl.playOdeToJoy();
+            }
         }
         updateSerialActivity();
         return true;

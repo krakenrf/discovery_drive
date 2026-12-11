@@ -43,6 +43,20 @@ void WebServerManager::begin() {
     int httpPort = getNetPorts(preferences).http;
     server = new WebServer(httpPort);
 
+    // Data replies are not stored by the browser: "Cache-Control: no-store" on every
+    // GET reply except the page ("/") and its static files, which keep their own
+    // Cache-Control (sendHeader() appends, so they must not get a second one).
+    // Runs before the route handler; the core clears response headers per request.
+    server->addMiddleware([](WebServer& srv, Middleware::Callback next) {
+        if (srv.method() == HTTP_GET) {
+            String uri = srv.uri();
+            if (uri != "/" && uri != "/styles.css" && uri != "/script.js" && uri != "/Logo-Circle-Cream.png") {
+                srv.sendHeader("Cache-Control", "no-store");
+            }
+        }
+        return next();
+    });
+
     safeCopy(wifi_ssid, preferences.getString("wifi_ssid", "").c_str(), sizeof(wifi_ssid));
     safeCopy(wifi_password, preferences.getString("wifi_password", "").c_str(), sizeof(wifi_password));
     safeCopy(_loginUser, preferences.getString("loginUser", "").c_str(), sizeof(_loginUser));
@@ -133,19 +147,24 @@ void WebServerManager::setupSystemControlRoutes() {
     server->on("/restart", HTTP_POST, [this]() {
         String htmlResponse = createRestartResponse("Restarting", "Restarting...");
         server->send(200, "text/html", htmlResponse);
-        delay(1000);
-        ESP.restart();
+        restartAfterResponse();
     });
 
     server->on("/resetNeedsUnwind", HTTP_POST, [this]() {
         String htmlResponse = createRestartResponse("Restarting", "Restarting...");
         server->send(200, "text/html", htmlResponse);
-        // Next boot: count 0 (old key, the fallback without "az_wrap"), side from the first reading
+        // Next boot: count 0 (old key, the fallback without "az_wrap"), side from the first reading.
+        // The hard stop goes on first (not persisted), so no motor moves until the
+        // restart and the control task cannot save "az_wrap" again after it is removed
+        // (it saves when the dish passes a boundary margin). The short wait lets a
+        // dish that is still coasting come to rest, so any save that coasting
+        // triggers happens before the keys are cleared, not after.
+        msc.setHardStop(true, "Reset Needs Unwind");
+        delay(200);
         bool removed = !preferences.isKey("az_wrap") || preferences.remove("az_wrap");
         bool zeroed = preferences.putInt("needs_unwind", 0) != 0;
         if (!removed || !zeroed) _logger.error("Reset Needs Unwind: clearing the saved cable-wrap count failed");
-        delay(1000);
-        ESP.restart();
+        restartAfterResponse();
     });
 
 #if EMC_TEST_BUILD
@@ -155,8 +174,7 @@ void WebServerManager::setupSystemControlRoutes() {
         String htmlResponse = createRestartResponse("EMC Test Mode", "Rebooting into EMC test mode...");
         server->send(200, "text/html", htmlResponse);
         preferences.putBool("emc_mode", true);
-        delay(1000);
-        ESP.restart();
+        restartAfterResponse();
     });
 #else
     // Standard firmware: the EMC test mode is only in the EMC test build
@@ -213,8 +231,7 @@ void WebServerManager::setupSystemControlRoutes() {
         else kept += ", needs_unwind not set (0)";
         _logger.info("Reset EEPROM: all saved settings erased except the elevation tare and cable-wrap counter (" +
                      kept + ") - restarting");
-        delay(1000);
-        ESP.restart();
+        restartAfterResponse();
     });
 
     server->on("/setDebugLevel", HTTP_POST, [this]() {
@@ -489,13 +506,11 @@ void WebServerManager::setupConfigurationRoutes() {
             preferences.putString("wifi_password", wifi_password);
             String htmlResponse = createRestartResponse("WiFi Credentials Updated!", "WiFi Credentials Updated! Restarting...");
             server->send(200, "text/html", htmlResponse);
-            delay(1000);
-            ESP.restart();
+            restartAfterResponse();
         } else if (channelChanged) {
             String htmlResponse = createRestartResponse("WiFi Channel Updated!", "WiFi Channel Updated! Restarting...");
             server->send(200, "text/html", htmlResponse);
-            delay(1000);
-            ESP.restart();
+            restartAfterResponse();
         } else {
             server->send(204);
         }
@@ -530,8 +545,7 @@ void WebServerManager::setupConfigurationRoutes() {
                     "<button id='backButton' onclick=\"window.location.href='" + newUrl + "'\" disabled>Go Back (10)</button>\n"
                     "</body>\n</html>\n";
                 server->send(200, "text/html", htmlResponse);
-                delay(1000);
-                ESP.restart();
+                restartAfterResponse();
             } else {
                 server->send(400, "text/plain", "Hostname must be 1-32 characters");
             }
@@ -578,8 +592,7 @@ void WebServerManager::setupConfigurationRoutes() {
         // The Go Back button points at the port read back (what the next boot uses)
         String htmlResponse = createRestartResponse("Port Parameters Updated!", "Ports Updated! Restarting...");
         server->send(200, "text/html", htmlResponse);
-        delay(1000);
-        ESP.restart();
+        restartAfterResponse();
     });
 
     // Max speed limits in percent (0..100), set through setMaxSpeedPercent(). Every
@@ -1239,8 +1252,7 @@ void WebServerManager::setupFirmwareUploadRoute() {
 
                 server->send(200, "text/html", html);
 
-                delay(1000);
-                ESP.restart();
+                restartAfterResponse();
             } else {
                 String html = "<!DOCTYPE html><html><head><title>Firmware Update Failed</title>";
                 html += "<style>body{font-family:Arial;margin:40px;text-align:center;}";
@@ -1605,6 +1617,26 @@ bool WebServerManager::refuseIfHardStop(const char* what) {
     msc.noteHardStopRefusal(what);
     server->send(409, "text/plain", "HARD STOP is on - release it to move the dish");
     return true;
+}
+
+// Last step of a handler that restarts the device, called after its reply has been
+// sent (send() returns once the reply is queued in lwIP). Without it, a request that
+// arrives just after (e.g. the page's next /status poll) is accepted by the TCP stack
+// but never answered, and the browser waits for it until its keepalive gives up
+// (Chrome: ~45 s), holding back later requests to the same URL.
+//  1. Read and drop anything the browser sent beyond the request: closing a socket
+//     with unread data sends a reset, which can make the browser drop the reply.
+//  2. Close the reply's connection: lwIP sends the queued reply, then FIN.
+//  3. Close the listening socket: lwIP resets the connections it has accepted that
+//     the server has not taken yet, and new attempts are refused at once.
+//  4. Wait as before, so lwIP can deliver the reply, then restart.
+void WebServerManager::restartAfterResponse() {
+    NetworkClient& client = server->client();
+    client.clear();
+    client.stop();
+    server->close();
+    delay(1000);
+    ESP.restart();
 }
 
 // Returns true if string represents a valid float and stores result in outValue

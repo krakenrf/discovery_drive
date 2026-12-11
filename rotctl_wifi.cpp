@@ -268,6 +268,13 @@ void RotctlWifi::handlePositionCommand(const String& request) {
         _rotator_client.print("RPRT -1\n");
         return;
     }
+
+    // inf/nan (e.g. "P 1e39 0", "P nan 0"): refuse the whole command, neither axis moves
+    if (!isfinite(az) || !isfinite(el)) {
+        _logger.warn("Position command with a non-finite value refused: " + request);
+        _rotator_client.print("RPRT -1\n");
+        return;
+    }
     
     az = cleanupAzimuth(az);
     el = cleanupElevation(el);

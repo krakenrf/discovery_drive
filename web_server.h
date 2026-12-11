@@ -119,6 +119,9 @@ private:
     bool parseFloat(const String& str, float& outValue);
     // Sends 409 and returns true while the hard stop is latched (motion requests)
     bool refuseIfHardStop(const char* what);
+    // End of a handler that restarts: closes its connection and the listening
+    // socket (no connection left waiting for a reply), waits 1 s, restarts
+    void restartAfterResponse();
 };
 
 #endif // WEB_SERVER_H
