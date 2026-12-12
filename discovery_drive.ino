@@ -37,7 +37,7 @@
 #endif
 
 // Firmware version
-const char* FIRMWARE_VERSION = "2.3.1";
+const char* FIRMWARE_VERSION = "2.3.2";
  
 // I2C pins/clock/timeout are defined in MotorSensorController (motor_controller.h)
 const int _SERIAL_BAUD = 19200;

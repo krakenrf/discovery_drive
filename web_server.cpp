@@ -20,6 +20,7 @@
 #include "emc_test.h"  // EMC_TEST_BUILD
 #include "net_ports.h"
 #include "storage_status.h"
+#include <errno.h>
 
 // Rounding helpers — control JSON precision without String heap allocations
 static inline float r2(float v) { return roundf(v * 100.0f) / 100.0f; }
@@ -1387,6 +1388,55 @@ static size_t pageFsBlocks(size_t size) {
     return blocks;
 }
 
+// Largest file littlefs keeps inline in its directory block, with no data block of
+// its own: min(cache_size, block_size / 8) = min(512, 512) with the core's
+// CONFIG_LITTLEFS_CACHE_SIZE=512. Such a file fits even with no free block, so the
+// exact size pre-check does not refuse it.
+static constexpr size_t PAGE_FS_INLINE_MAX = 512;
+
+// File size the update page declares in the upload address (/fileupdate?size=<bytes>):
+// digits only, 1..maxSize. 0 = not usable.
+static size_t parseDeclaredUploadSize(const String& text, size_t maxSize) {
+    if (text.length() == 0) return 0;
+    size_t value = 0;
+    for (size_t i = 0; i < text.length(); i++) {
+        char c = text[i];
+        if (c < '0' || c > '9') return 0;
+        value = value * 10 + (size_t)(c - '0');
+        if (value > maxSize) return 0;  // also keeps value from overflowing
+    }
+    return value;
+}
+
+// Storage state after a failed write of a web-file upload. Read while the file is
+// still open: littlefs counts an open file's blocks in usedBytes() (lfs_fs_size)
+// only until it is closed, and closing a file whose write failed frees them again.
+// Out of space when the write failed with ENOSPC (esp_littlefs maps LFS_ERR_NOSPC
+// to it) or less than one block is free.
+struct PageFsWriteFailure {
+    int err;       // errno of the failed write (0 = none)
+    size_t used;   // filesystem bytes in use (whole blocks)
+    size_t total;  // filesystem size (0 = unknown)
+    bool noSpace;
+};
+
+static PageFsWriteFailure readPageFsWriteFailure(int err) {
+    PageFsWriteFailure f;
+    f.err = err;
+    f.total = LittleFS.totalBytes();
+    f.used = LittleFS.usedBytes();
+    bool lessThanABlock = f.total > 0 && (f.used >= f.total || f.total - f.used < PAGE_FS_BLOCK_SIZE);
+    f.noSpace = (err == ENOSPC) || lessThanABlock;
+    return f;
+}
+
+// The evidence for the log line, e.g. "errno 28, filesystem 131072 of 131072 bytes in use"
+static String pageFsWriteFailureText(const PageFsWriteFailure& f) {
+    String text = "errno " + String(f.err);
+    text += ", filesystem " + String((unsigned)f.used) + " of " + String((unsigned)f.total) + " bytes in use";
+    return text;
+}
+
 // Text every real index.html has within its first HTTP_UPLOAD_BUFLEN bytes (the
 // <title>). Changing the title means older firmware refuses the new page.
 static const char PAGE_INDEX_MARKER[] = "Discovery Dish Rotator Web Control";
@@ -1460,7 +1510,6 @@ void WebServerManager::handleFileUpload() {
                            // yet: the first data chunk is checked first
         size_t bytesWritten;
         bool mutexHeld;
-        unsigned long startTime;
         
         void reset() {
             if (file) {
@@ -1474,20 +1523,14 @@ void WebServerManager::handleFileUpload() {
             awaitingData = false;
             bytesWritten = 0;
             mutexHeld = false;
-            startTime = 0;
-        }
-        
-        bool isStale(unsigned long timeoutMs = 30000) {
-            // Consider upload stale if no activity for 30 seconds
-            return (startTime > 0 && (millis() - startTime) > timeoutMs);
         }
     };
     
     static UploadState state;
     static const size_t MAX_UPLOAD_SIZE = 3 * 1024 * 1024;
-    static const unsigned long UPLOAD_TIMEOUT_MS = 30000;
-    // Multipart framing in the request size (boundaries, part headers): the size
-    // pre-check refuses a file only when it is too large even without this much
+    // Multipart framing in the request size (boundaries, part headers): without a
+    // declared file size (?size=), the size pre-check refuses a file only when it is
+    // too large even without this much
     static const size_t UPLOAD_FRAMING_SLACK = 1024;
 
     // Records a failure, saying what is on the device now: if this upload removed
@@ -1501,17 +1544,17 @@ void WebServerManager::handleFileUpload() {
                                     : "The file is not on the device.");
     };
 
-    // Detect and clean up stale uploads before processing
-    if (state.startTime > 0 && state.isStale(UPLOAD_TIMEOUT_MS)) {
-        _logger.warn("Cleaning up stale upload: " + state.filename);
-        if (state.file) {
-            state.file.close();
-        }
-        if (state.mutexHeld && _fileMutex != NULL) {
-            xSemaphoreGive(_fileMutex);
-        }
-        state.reset();
-    }
+    // For the log line of a cleanup: what removing this upload's leftovers leaves
+    auto cleanupNote = []() -> String {
+        if (!state.fileChanged) return String("");
+        return String(state.hadOldCopy ? " - the previous copy was removed, the file is not on the device now"
+                                       : " - the partial file was removed");
+    };
+
+    // No time limit between the callbacks of one upload: the core itself aborts the
+    // request when no byte arrives for 5 s (HTTP_MAX_SEND_WAIT, then ABORTED below),
+    // and an upload that is slow but still sending is let finish - by then the old
+    // copy is already gone.
 
     if (upload.status == UPLOAD_FILE_START) {
         _logger.info("Starting upload: " + String(upload.filename.c_str()));
@@ -1522,19 +1565,26 @@ void WebServerManager::handleFileUpload() {
         _fileUploadSuccess = false;
         _fileUploadError[0] = '\0';
         
-        // Clean up any previous incomplete upload
-        if (state.file) {
-            _logger.warn("Cleaning up previous incomplete upload");
-            state.file.close();
-        }
-        if (state.mutexHeld && _fileMutex != NULL) {
-            xSemaphoreGive(_fileMutex);
+        // Left over from an upload that got neither END nor ABORTED. Not expected (the
+        // core ends every file part with one of them), so this is only a safety net:
+        // clean up as ABORTED does - close the file, remove what that upload changed,
+        // release the mutex.
+        if (state.filename.length() > 0 || state.file || state.mutexHeld) {
+            _logger.warn("Cleaning up an unfinished upload: " + state.filename + cleanupNote());
+            if (state.file) {
+                state.file.close();
+                state.file = File();
+            }
+            if (state.fileChanged && StorageStatus::fsMounted()) LittleFS.remove("/" + state.filename);
+            if (state.mutexHeld && _fileMutex != NULL) {
+                xSemaphoreGive(_fileMutex);
+                state.mutexHeld = false;
+            }
         }
         
         // Reset all state for new upload
         state.reset();
         state.filename = upload.filename;
-        state.startTime = millis();
         
         if (!isValidUpdateFile(upload.filename)) {
             _logger.error("Invalid file type: " + upload.filename);
@@ -1572,9 +1622,6 @@ void WebServerManager::handleFileUpload() {
         }
         
     } else if (upload.status == UPLOAD_FILE_WRITE) {
-        // Update activity timestamp (before the early return, so the stale check sees activity)
-        state.startTime = millis();
-
         // Already failed (reason recorded): drop the rest of the data quietly
         if (_fileUploadError[0] != '\0') return;
         
@@ -1646,25 +1693,51 @@ void WebServerManager::handleFileUpload() {
 
             // Size pre-check, after the content check and before the old copy is
             // touched: refuse a file that cannot fit even on its own, i.e. in the free
-            // blocks plus the old copy's blocks. The request size includes the
-            // multipart framing, so this is lenient: a file that only just does not fit
-            // gets through and fails while writing. Skipped when the request size or
-            // the old copy's size is unknown.
+            // blocks plus the old copy's blocks (an inline old copy is counted as one
+            // block, which only makes this lenient). Skipped when the old copy's size
+            // is unknown.
+            //  - With the file size the update page declares (?size=<bytes>) the check
+            //    is exact: refused when declaredSize > availBytes, which is the same as
+            //    pageFsBlocks(declaredSize) > availBlocks. A file of at most
+            //    PAGE_FS_INLINE_MAX bytes needs no block and is never refused. A
+            //    declared size that is too small just lets the file through to the
+            //    write failure below.
+            //  - Without it (other clients) only the request size is known, which
+            //    includes the multipart framing, so the check is lenient: a file up to
+            //    UPLOAD_FRAMING_SLACK bytes too large gets through and fails while
+            //    writing. Skipped when the request size is unknown.
             int contentLength = server->clientContentLength();
+            size_t declaredSize = server->hasArg("size") ? parseDeclaredUploadSize(server->arg("size"), MAX_UPLOAD_SIZE) : 0;
+            if (declaredSize > 0 && contentLength > 0 && declaredSize > (size_t)contentLength) {
+                declaredSize = 0;  // larger than its own request: not usable
+            }
+            if (declaredSize == 0 && server->hasArg("size")) {
+                _logger.debug("Upload of " + state.filename + ": size argument not usable, request size used instead");
+            }
             size_t totalBytes = LittleFS.totalBytes();
             size_t usedBytes = LittleFS.usedBytes();
-            if (contentLength > 0 && oldSizeKnown && totalBytes > 0) {
+            if ((declaredSize > 0 || contentLength > 0) && oldSizeKnown && totalBytes > 0) {
                 size_t freeBlocks = (totalBytes > usedBytes ? totalBytes - usedBytes : 0) / PAGE_FS_BLOCK_SIZE;
                 size_t availBlocks = freeBlocks + pageFsBlocks(oldSize);
                 size_t availBytes = pageFsCapacity(availBlocks);
                 size_t minFileSize = ((size_t)contentLength > UPLOAD_FRAMING_SLACK) ? (size_t)contentLength - UPLOAD_FRAMING_SLACK : 0;
-                if (minFileSize > availBytes) {
-                    _logger.error("Upload refused: " + state.filename + " (request " + String(contentLength) +
-                                  " bytes) does not fit - " + String(freeBlocks) + " free blocks + " +
+                bool tooLarge = (declaredSize > 0) ? (declaredSize > PAGE_FS_INLINE_MAX && declaredSize > availBytes)
+                                                   : (minFileSize > availBytes);
+                if (tooLarge) {
+                    _logger.error("Upload refused: " + state.filename +
+                                  (declaredSize > 0 ? " (" + String(declaredSize) + " bytes)"
+                                                    : " (request " + String(contentLength) + " bytes)") +
+                                  " does not fit - " + String(freeBlocks) + " free blocks + " +
                                   String(availBlocks - freeBlocks) + " of the old copy = " + String(availBytes) + " bytes");
-                    snprintf(_fileUploadError, sizeof(_fileUploadError),
-                             "File too large for the page storage: about %d bytes, at most %u bytes available. Nothing was changed.",
-                             contentLength, (unsigned)availBytes);
+                    if (declaredSize > 0) {
+                        snprintf(_fileUploadError, sizeof(_fileUploadError),
+                                 "File too large for the page storage: %u bytes, at most %u bytes available. Nothing was changed.",
+                                 (unsigned)declaredSize, (unsigned)availBytes);
+                    } else {
+                        snprintf(_fileUploadError, sizeof(_fileUploadError),
+                                 "File too large for the page storage: about %d bytes, at most %u bytes available. Nothing was changed.",
+                                 contentLength, (unsigned)availBytes);
+                    }
                     if (state.mutexHeld && _fileMutex != NULL) {
                         xSemaphoreGive(_fileMutex);
                         state.mutexHeld = false;
@@ -1708,21 +1781,30 @@ void WebServerManager::handleFileUpload() {
         }
         
         if (state.file && state.success && upload.currentSize > 0) {
+            errno = 0;
             size_t written = state.file.write(upload.buf, upload.currentSize);
             if (written != upload.currentSize) {
-                _logger.error("Write failed - expected " + String(upload.currentSize) + 
-                             ", wrote " + String(written));
-                // Passed the pre-check (lenient) but does not fit after all
-                setChangedFailure("Write failed - the file does not fit in the page storage.");
+                // File::write() goes through a stdio buffer, so the failed write to
+                // littlefs can hold data of earlier chunks. Storage state read now,
+                // while the file is still open.
+                PageFsWriteFailure failure = readPageFsWriteFailure(errno);
+                _logger.error("Write failed - expected " + String(upload.currentSize) +
+                             ", wrote " + String(written) + " (" + pageFsWriteFailureText(failure) + ")");
+                // Out of space although the size pre-check passed: no declared size (the
+                // lenient check), or a declared size that was too small
+                setChangedFailure(failure.noSpace ? "Write failed - the file does not fit in the page storage."
+                                                  : "Write failed - storage error.");
                 state.success = false;
             } else {
                 state.bytesWritten += written;
             }
         } else if (!state.file) {
-            // Only after the stale cleanup reset this upload's state: what it did on
-            // the device is not known here, so the reason makes no claim about it
+            // Not reached in any known way: from the first data chunk on the file stays
+            // open until END / ABORTED, and every failure that closes it records a
+            // reason, so the chunks after it are dropped above. Kept as a safety net;
+            // END removes what this upload changed.
             _logger.error("File handle invalid during write");
-            safeCopy(_fileUploadError, "Upload failed - file not open.", sizeof(_fileUploadError));
+            setChangedFailure("Upload failed - file not open.");
             state.success = false;
         }
         
@@ -1731,8 +1813,17 @@ void WebServerManager::handleFileUpload() {
                      String(upload.totalSize) + " bytes (written: " + 
                      String(state.bytesWritten) + ")");
 
-        // Close file first
+        // Close the file first. Before that, flush it (stdio buffer into littlefs, then
+        // sync): a write failure there is not reported by File::flush() or close(), so
+        // errno and the storage state are read now, while the file is still open (see
+        // readPageFsWriteFailure). Used only when the size check below fails.
+        PageFsWriteFailure flushState = {0, 0, 0, false};
         if (state.file) {
+            if (_fileUploadError[0] == '\0' && state.success) {
+                errno = 0;
+                state.file.flush();
+                flushState = readPageFsWriteFailure(errno);
+            }
             state.file.close();
             state.file = File();
         }
@@ -1744,15 +1835,18 @@ void WebServerManager::handleFileUpload() {
         }
         
         // Success needs the data written, no recorded error and the size on the device
-        // checked: LittleFS can lose the last block at close when it is full, and
-        // File::close() reports nothing
+        // checked: the last data reaches littlefs only at the flush above, and a
+        // failure there is not reported
         if (_fileUploadError[0] == '\0' && state.bytesWritten == 0) {
             // Empty file: no data chunk came, so nothing was removed or opened
             setChangedFailure("No data received.");
         }
         if (_fileUploadError[0] == '\0' && state.success && !verifyUploadedFile(state.filename, state.bytesWritten)) {
+            _logger.error("Stored file incomplete: " + state.filename + " - " + String(state.bytesWritten) +
+                          " bytes written (at the final flush: " + pageFsWriteFailureText(flushState) + ")");
             // Removed below, like any failed upload
-            setChangedFailure("The stored file came out incomplete (not enough space).");
+            setChangedFailure(flushState.noSpace ? "The stored file came out incomplete (not enough space)."
+                                                 : "The stored file came out incomplete.");
         }
         bool uploadOk = state.success && state.bytesWritten > 0 && _fileUploadError[0] == '\0';
         if (!uploadOk && _fileUploadError[0] == '\0') {
@@ -1777,10 +1871,7 @@ void WebServerManager::handleFileUpload() {
         
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
         // No reply goes out (below), so the log says what is on the device now
-        _logger.warn("Upload aborted: " + state.filename +
-                     (!state.fileChanged ? String("") :
-                      state.hadOldCopy ? String(" - the previous copy was removed, the file is not on the device now")
-                                       : String(" - the partial file was removed")));
+        _logger.warn("Upload aborted: " + state.filename + cleanupNote());
         
         // Close and delete what this upload left (partial file)
         if (state.file) {
@@ -2314,7 +2405,7 @@ String WebServerManager::generateUploadJavaScript() {
            "    submitBtn.innerHTML = isRegular ? 'Upload File' : 'Upload Firmware';"
            "  };"
            "  "
-           "  xhr.open('POST', url);"
+           "  xhr.open('POST', isRegular ? url + '?size=' + file.size : url);"
            "  xhr.send(formData);"
            "  return false;"
            "}"
