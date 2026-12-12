@@ -67,12 +67,9 @@ public:
     void handleStaticFile(const String& filePath, const String& contentType, const char* cacheControl = nullptr);
     String loadIndexHTML();
 
-    // Authentication getters and setters
-    const char* getLoginUser();
-    // Setters return false if the login mutex could not be taken (nothing changed);
-    // safe from any task (serial RESET_WEB_PW uses them)
+    // Authentication setters: return false if the login mutex could not be taken
+    // (nothing changed); safe from any task (serial RESET_WEB_PW uses them)
     bool setLoginUser(const char* loginUser);
-    const char* getLoginPassword();
     bool setLoginPassword(const char* loginPassword);
 
     // Public members
@@ -102,9 +99,10 @@ private:
     char _firmwareUpdateError[128] = "";
 
     // Web-file upload result (/fileupdate reply), same pattern: set by
-    // handleFileUpload(), cleared at each upload start and after each reply
+    // handleFileUpload(), cleared at each upload start and after each reply.
+    // The longest reason is 162 chars (the saved-web-page text for the logo).
     bool _fileUploadSuccess = false;
-    char _fileUploadError[128] = "";
+    char _fileUploadError[192] = "";
 
     // Thread synchronization
     SemaphoreHandle_t _fileMutex = NULL;

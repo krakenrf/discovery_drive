@@ -21,13 +21,14 @@
 
 // System includes
 #include <Preferences.h>
-#include <HTTPClient.h>
 #include <WiFiClient.h>
 #include <ArduinoJson.h>
 #include <atomic>
 
 // Custom includes
 #include "logger.h"
+
+class ReplyReader;  // weather_poller.cpp: reads the reply with time limits
 
 struct WeatherData {
     float currentWindSpeed = 0.0;       // km/h
@@ -85,7 +86,7 @@ public:
     bool setApiKey(const String& apiKey);
     float getLatitude();
     float getLongitude();
-    const char* getApiKey();
+    void getApiKey(char* out, size_t outSize);       // copy under the key's lock
     bool isLocationConfigured();
     bool isApiKeyConfigured();
     bool isFullyConfigured();
@@ -93,7 +94,7 @@ public:
     // Data access methods (thread-safe)
     WeatherData getWeatherData();
     bool isDataValid();
-    const char* getLastError();
+    void getLastError(char* out, size_t outSize);    // copy under the data lock
     unsigned long getLastUpdateTime();
 
     // Control methods
@@ -159,8 +160,13 @@ private:
     static constexpr unsigned long POLL_INTERVAL_MS = 300000;       // 5 minutes
     static constexpr unsigned long RETRY_INTERVAL_MS = 60000;       // 60 seconds on error
     static constexpr unsigned long FIRST_POLL_DELAY_MS = 5000;      // first attempt waits for the system to settle
-    static constexpr unsigned long HTTP_CONNECT_TIMEOUT_MS = 15000; // 15s for the TCP connect
-    static constexpr unsigned long HTTP_READ_TIMEOUT_MS = 10000;    // max gap while waiting for the response headers (fits HTTPClient's uint16_t)
+    // One fetch is a hand-written HTTP/1.0 GET with a limit on every phase;
+    // worst case about 71 s, DNS included (~92 s with a global IPv6 address) - see pollWeatherData()
+    static constexpr unsigned long HTTP_CONNECT_TIMEOUT_MS = 15000; // TCP connect (the DNS lookup before it is bounded by lwIP)
+    static constexpr unsigned long WEATHER_HEADER_STALL_MS = 10000; // status line + headers: give up after this long without data
+    static constexpr unsigned long WEATHER_HEADER_TOTAL_MS = 10000; // status line + headers: give up when they take longer in all
+    static constexpr size_t WEATHER_HEADER_LINE_MAX = 256;          // bytes kept per line; the rest of a longer header line is skipped (status line: error)
+    static constexpr size_t WEATHER_HEADER_BYTES_MAX = 8192;        // status line + headers in all, skipped bytes included; more = error
     static constexpr unsigned long WEATHER_REPLY_STALL_MS = 5000;   // reply body: give up after this long without data
     static constexpr unsigned long WEATHER_REPLY_TOTAL_MS = 15000;  // reply body: give up when the whole body takes longer
     static constexpr size_t JSON_HEAP_LIMIT = 32768;                // cap on the filtered reply's heap (~10-15 KB expected)
@@ -200,14 +206,17 @@ private:
 
     // WiFiClient created fresh per-request in pollWeatherData() to avoid
     // stale-socket errors when the server closes the idle connection. The
-    // reply (plain HTTP/1.0) is parsed straight from the socket through a
-    // filter, so no response buffer is needed.
+    // request is a plain HTTP/1.0 GET written by hand; the status line and
+    // headers are read a line at a time into a fixed stack buffer (the rest of
+    // an over-long header line is skipped), and the body is parsed straight
+    // from the socket through a filter, so no response buffer is needed.
 
     // Core functionality helpers
     bool shouldPollWeather();
     void pollAndUpdate(bool wifiConnected);
     bool pollWeatherData();
-    const char* buildApiUrl();
+    const char* readReplyHeaders(ReplyReader& reader, int& status);  // nullptr = OK, else the error text
+    bool buildApiPath(char* out, size_t outSize);
     
     // Data processing helpers
     bool extractCurrentWeather(JsonDocument& doc);
@@ -234,7 +243,6 @@ private:
     float validateWindSpeed(float speed);
     float validateWindDirection(float direction);
     void formatWeatherApiTime(const char* apiTime, char* out, size_t outSize);
-    const char* getRelativeUpdateTime();
     int getCurrentHourFromTime(const char* timeStr);
     int getHourFromTimeString(const char* timeStr);
     bool isValidCoordinate(float lat, float lon);

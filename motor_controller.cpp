@@ -1260,26 +1260,6 @@ void MotorSensorController::updateWindTrackingStatus() {
     }
 }
 
-WindTrackingState MotorSensorController::getWindTrackingState() {
-    WindTrackingState state;
-    state.active = _windTrackingActive.load();
-    state.lastDirection = _lastWindTrackingDirection;
-
-    WeatherPoller* wp = _weatherPoller;  // Local copy
-
-    if (!state.active) {
-        safeCopy(state.status, "Inactive", sizeof(state.status));
-    } else if (wp == nullptr || !wp->isDataValid()) {
-        safeCopy(state.status, "Active (No weather data)", sizeof(state.status));
-    } else {
-        WeatherData weatherData = wp->getWeatherData();
-        snprintf(state.status, sizeof(state.status), "Active - Wind: %.1f°, Target: %.1f°",
-                 weatherData.currentWindDirection, state.lastDirection);
-    }
-
-    return state;
-}
-
 bool MotorSensorController::shouldActivateWindTracking() {
     WeatherPoller* wp = _weatherPoller;  // Local copy
     if (wp == nullptr) {
@@ -1318,9 +1298,10 @@ bool MotorSensorController::shouldActivateWindTracking() {
     
     if (!wp->isDataValid()) {
         _logger.debug("Wind tracking blocked: Weather data not valid");
-        String error = wp->getLastError();
-        if (error.length() > 0) {
-            _logger.debug("  Weather error: " + error);
+        char error[sizeof(WeatherData::errorMessage)];
+        wp->getLastError(error, sizeof(error));
+        if (error[0] != '\0') {
+            _logger.debug("  Weather error: " + String(error));
         }
         return false;
     }
@@ -1390,13 +1371,6 @@ void MotorSensorController::performWindTracking() {
 
 bool MotorSensorController::isWindTrackingActive() {
     return _windTrackingActive.load();
-}
-
-const char* MotorSensorController::getWindTrackingStatus() {
-    static char buf[64];
-    WindTrackingState state = getWindTrackingState();
-    safeCopy(buf, state.status, sizeof(buf));
-    return buf;
 }
 
 void MotorSensorController::setDirectionLockEnabled(bool enabled) {

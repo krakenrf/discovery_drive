@@ -1131,7 +1131,7 @@ void WebServerManager::setupAPIRoutes() {
             doc["currentWindGust"] = "N/A";
             doc["currentWeatherTime"] = "N/A";
             doc["weatherLastUpdate"] = "Never";
-            doc["weatherError"] = weatherPoller.getLastError();
+            doc["weatherError"] = weatherData.errorMessage;  // char array: ArduinoJson copies it
         }
 
         // Wind safety data (in-memory via mutex)
@@ -1361,6 +1361,71 @@ void WebServerManager::handleOTAUpload() {
     server->send(200, "text/html", html);
 }
 
+// LittleFS on the page partition: 4 KB blocks (the flash sector; the image is built
+// with mklittlefs -b 4096). A file is a CTZ skip-list: its block 0 holds 4096 data
+// bytes, block i >= 1 starts with ctz(i)+1 four-byte pointers. Used for the space
+// pre-check in handleFileUpload().
+static constexpr size_t PAGE_FS_BLOCK_SIZE = 4096;
+
+// Data bytes that fit in this many blocks
+static size_t pageFsCapacity(size_t blocks) {
+    size_t bytes = 0;
+    for (size_t i = 0; i < blocks; i++) {
+        bytes += PAGE_FS_BLOCK_SIZE - (i == 0 ? 0 : 4 * ((size_t)__builtin_ctz((unsigned)i) + 1));
+    }
+    return bytes;
+}
+
+// Blocks a file of this size occupies
+static size_t pageFsBlocks(size_t size) {
+    size_t blocks = 0;
+    size_t bytes = 0;
+    while (bytes < size) {
+        bytes += PAGE_FS_BLOCK_SIZE - (blocks == 0 ? 0 : 4 * ((size_t)__builtin_ctz((unsigned)blocks) + 1));
+        blocks++;
+    }
+    return blocks;
+}
+
+// Text every real index.html has within its first HTTP_UPLOAD_BUFLEN bytes (the
+// <title>). Changing the title means older firmware refuses the new page.
+static const char PAGE_INDEX_MARKER[] = "Discovery Dish Rotator Web Control";
+
+enum PageContentCheck { PAGE_CONTENT_OK = 0, PAGE_CONTENT_WEB_PAGE, PAGE_CONTENT_NOT_PNG };
+
+// Content check of a web-file upload, on its first data chunk (the first
+// HTTP_UPLOAD_BUFLEN = 1436 bytes of the file, or all of it if shorter; not
+// NUL-terminated). A browser's "Save link as" on GitHub's file list saves GitHub's
+// HTML page under the file's name; this refuses that before the copy on the
+// device is touched:
+//  - index.html must contain PAGE_INDEX_MARKER;
+//  - script.js and styles.css must not start with '<' (after an optional UTF-8
+//    BOM and whitespace; a chunk that is only that passes);
+//  - Logo-Circle-Cream.png must start with the PNG signature (WEB_PAGE if it
+//    starts with '<' instead, otherwise NOT_PNG).
+static PageContentCheck checkPageFileContent(const String& filename, const uint8_t* data, size_t len) {
+    size_t i = 0;
+    if (len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) i = 3;  // UTF-8 BOM
+    while (i < len && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n')) i++;
+    bool startsWithTag = (i < len && data[i] == '<');
+
+    if (filename == "index.html") {
+        const size_t markerLen = sizeof(PAGE_INDEX_MARKER) - 1;
+        for (size_t pos = 0; pos + markerLen <= len; pos++) {
+            if (memcmp(data + pos, PAGE_INDEX_MARKER, markerLen) == 0) return PAGE_CONTENT_OK;
+        }
+        return PAGE_CONTENT_WEB_PAGE;
+    }
+    if (filename == "Logo-Circle-Cream.png") {
+        static const uint8_t PNG_SIGNATURE[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+        if (len >= sizeof(PNG_SIGNATURE) && memcmp(data, PNG_SIGNATURE, sizeof(PNG_SIGNATURE)) == 0) {
+            return PAGE_CONTENT_OK;
+        }
+        return startsWithTag ? PAGE_CONTENT_WEB_PAGE : PAGE_CONTENT_NOT_PNG;
+    }
+    return startsWithTag ? PAGE_CONTENT_WEB_PAGE : PAGE_CONTENT_OK;  // script.js, styles.css
+}
+
 void WebServerManager::handleFileUpload() {
     // Not a multipart file upload (raw-body path, no upload object - see
     // UploadAwareWebServer): nothing to do; the reply is then "No file received."
@@ -1387,7 +1452,12 @@ void WebServerManager::handleFileUpload() {
         String filename;
         File file;
         bool success;
-        bool opened;    // this upload's open("w") succeeded, i.e. it truncated the file
+        bool hadOldCopy;   // the file was on the device before this upload changed it
+                           // (noted at the first data chunk, under the file mutex)
+        bool fileChanged;  // this upload removed the old copy or created the file, so a
+                           // failure leaves no file (cleanup removes what is left)
+        bool awaitingData; // START passed (file mutex held), nothing removed or opened
+                           // yet: the first data chunk is checked first
         size_t bytesWritten;
         bool mutexHeld;
         unsigned long startTime;
@@ -1399,7 +1469,9 @@ void WebServerManager::handleFileUpload() {
             filename = "";
             file = File();
             success = false;
-            opened = false;
+            hadOldCopy = false;
+            fileChanged = false;
+            awaitingData = false;
             bytesWritten = 0;
             mutexHeld = false;
             startTime = 0;
@@ -1414,6 +1486,20 @@ void WebServerManager::handleFileUpload() {
     static UploadState state;
     static const size_t MAX_UPLOAD_SIZE = 3 * 1024 * 1024;
     static const unsigned long UPLOAD_TIMEOUT_MS = 30000;
+    // Multipart framing in the request size (boundaries, part headers): the size
+    // pre-check refuses a file only when it is too large even without this much
+    static const size_t UPLOAD_FRAMING_SLACK = 1024;
+
+    // Records a failure, saying what is on the device now: if this upload removed
+    // the old copy or created the file, the file is not there any more (cleanup
+    // removes what is left); otherwise nothing was changed. what <= 124 chars, so
+    // the longest text fits _fileUploadError[192].
+    auto setChangedFailure = [this](const char* what) {
+        snprintf(_fileUploadError, sizeof(_fileUploadError), "%s %s", what,
+                 !state.fileChanged ? "Nothing was changed."
+                 : state.hadOldCopy ? "The previous copy was removed; the file is not on the device now."
+                                    : "The file is not on the device.");
+    };
 
     // Detect and clean up stale uploads before processing
     if (state.startTime > 0 && state.isStale(UPLOAD_TIMEOUT_MS)) {
@@ -1431,7 +1517,8 @@ void WebServerManager::handleFileUpload() {
         _logger.info("Starting upload: " + String(upload.filename.c_str()));
 
         // New result for the /fileupdate reply; every failure below records a
-        // reason (fixed text, it goes into HTML)
+        // reason (fixed text, it goes into the HTML reply as is: no '<' or '&'; a
+        // bare '>' as in "Code > Download ZIP" is plain text in HTML)
         _fileUploadSuccess = false;
         _fileUploadError[0] = '\0';
         
@@ -1471,22 +1558,14 @@ void WebServerManager::handleFileUpload() {
             }
         }
         
-        String filepath = "/" + upload.filename;
-        
         if (_fileMutex != NULL && xSemaphoreTake(_fileMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
             state.mutexHeld = true;
-            state.file = LittleFS.open(filepath, "w");
-            
-            if (state.file) {
-                _logger.debug("File opened for writing: " + filepath);
-                state.success = true;
-                state.opened = true;
-            } else {
-                _logger.error("Cannot open file: " + filepath);
-                safeCopy(_fileUploadError, "Cannot open the file for writing.", sizeof(_fileUploadError));
-                xSemaphoreGive(_fileMutex);
-                state.mutexHeld = false;
-            }
+
+            // Nothing on the device is touched yet: the first data chunk gets the
+            // content check (checkPageFileContent), then the size pre-check, and only
+            // then is the old copy removed and the file opened. The file mutex stays
+            // held until END / ABORTED, so the filesystem does not change meanwhile.
+            state.awaitingData = true;
         } else {
             _logger.error("Cannot acquire file mutex (timeout)");
             safeCopy(_fileUploadError, "The filesystem is busy. Nothing was changed - try again.", sizeof(_fileUploadError));
@@ -1505,15 +1584,14 @@ void WebServerManager::handleFileUpload() {
         // Check file size limit
         if (state.bytesWritten + upload.currentSize > MAX_UPLOAD_SIZE) {
             _logger.error("File too large - exceeds " + String(MAX_UPLOAD_SIZE) + " byte limit");
-            safeCopy(_fileUploadError, "File too large. Maximum size is 3MB.", sizeof(_fileUploadError));
+            setChangedFailure("File too large. Maximum size is 3MB.");
             state.success = false;
             
-            // Clean up immediately
+            // Clean up immediately (the removal at the end is then a no-op)
             if (state.file) {
                 state.file.close();
                 state.file = File();
                 LittleFS.remove("/" + state.filename);  // Delete partial file
-                state.opened = false;                   // already removed
             }
             if (state.mutexHeld && _fileMutex != NULL) {
                 xSemaphoreGive(_fileMutex);
@@ -1521,19 +1599,128 @@ void WebServerManager::handleFileUpload() {
             }
             return;
         }
+
+        // First data of the file: check what it is, then whether it fits, before
+        // anything on the device is touched; then replace the old copy. The content
+        // reason comes first: a saved web page is usually too large as well.
+        if (state.awaitingData) {
+            if (upload.currentSize == 0) return;  // empty file: nothing removed or opened, END reports it
+            state.awaitingData = false;
+
+            PageContentCheck content = checkPageFileContent(state.filename, upload.buf, upload.currentSize);
+            if (content != PAGE_CONTENT_OK) {
+                if (content == PAGE_CONTENT_NOT_PNG) {
+                    _logger.error("Upload refused: " + state.filename + " is not a PNG image");
+                    safeCopy(_fileUploadError, "This is not a PNG image. Nothing was changed.", sizeof(_fileUploadError));
+                } else {
+                    _logger.error("Upload refused: " + state.filename + " is not the real file (" +
+                                  (state.filename == "index.html" ? "marker text missing" : "starts like a web page") + ")");
+                    // filename is one of the four valid names, so it is safe in the HTML reply
+                    snprintf(_fileUploadError, sizeof(_fileUploadError),
+                             "This is not the real %s - it looks like a web page saved from a browser. "
+                             "Get the files with Code > Download ZIP on GitHub. Nothing was changed.",
+                             state.filename.c_str());
+                }
+                if (state.mutexHeld && _fileMutex != NULL) {
+                    xSemaphoreGive(_fileMutex);
+                    state.mutexHeld = false;
+                }
+                return;
+            }
+
+            String filepath = "/" + state.filename;
+
+            // The copy on the device now, if any, and the blocks it holds
+            size_t oldSize = 0;
+            bool oldSizeKnown = true;
+            state.hadOldCopy = LittleFS.exists(filepath);
+            if (state.hadOldCopy) {
+                File old = LittleFS.open(filepath, "r");
+                if (old) {
+                    oldSize = old.size();
+                    old.close();
+                } else {
+                    oldSizeKnown = false;
+                }
+            }
+
+            // Size pre-check, after the content check and before the old copy is
+            // touched: refuse a file that cannot fit even on its own, i.e. in the free
+            // blocks plus the old copy's blocks. The request size includes the
+            // multipart framing, so this is lenient: a file that only just does not fit
+            // gets through and fails while writing. Skipped when the request size or
+            // the old copy's size is unknown.
+            int contentLength = server->clientContentLength();
+            size_t totalBytes = LittleFS.totalBytes();
+            size_t usedBytes = LittleFS.usedBytes();
+            if (contentLength > 0 && oldSizeKnown && totalBytes > 0) {
+                size_t freeBlocks = (totalBytes > usedBytes ? totalBytes - usedBytes : 0) / PAGE_FS_BLOCK_SIZE;
+                size_t availBlocks = freeBlocks + pageFsBlocks(oldSize);
+                size_t availBytes = pageFsCapacity(availBlocks);
+                size_t minFileSize = ((size_t)contentLength > UPLOAD_FRAMING_SLACK) ? (size_t)contentLength - UPLOAD_FRAMING_SLACK : 0;
+                if (minFileSize > availBytes) {
+                    _logger.error("Upload refused: " + state.filename + " (request " + String(contentLength) +
+                                  " bytes) does not fit - " + String(freeBlocks) + " free blocks + " +
+                                  String(availBlocks - freeBlocks) + " of the old copy = " + String(availBytes) + " bytes");
+                    snprintf(_fileUploadError, sizeof(_fileUploadError),
+                             "File too large for the page storage: about %d bytes, at most %u bytes available. Nothing was changed.",
+                             contentLength, (unsigned)availBytes);
+                    if (state.mutexHeld && _fileMutex != NULL) {
+                        xSemaphoreGive(_fileMutex);
+                        state.mutexHeld = false;
+                    }
+                    return;
+                }
+            }
+
+            // Remove the old copy first. Opening with "w" frees it at once anyway
+            // (esp_littlefs syncs right after the open), and there is seldom room for
+            // two copies on this partition; removing it here keeps that from
+            // depending on the library. From here on the old copy is gone.
+            if (state.hadOldCopy) {
+                if (!LittleFS.remove(filepath)) {
+                    _logger.error("Cannot remove the old copy of " + filepath);
+                    safeCopy(_fileUploadError, "Cannot replace the file on the device.", sizeof(_fileUploadError));
+                    if (state.mutexHeld && _fileMutex != NULL) {
+                        xSemaphoreGive(_fileMutex);
+                        state.mutexHeld = false;
+                    }
+                    return;
+                }
+                state.fileChanged = true;
+            }
+
+            state.file = LittleFS.open(filepath, "w");
+
+            if (state.file) {
+                _logger.debug("File opened for writing: " + filepath);
+                state.success = true;
+                state.fileChanged = true;
+            } else {
+                _logger.error("Cannot open file: " + filepath);
+                setChangedFailure("Cannot open the file for writing.");
+                if (state.mutexHeld && _fileMutex != NULL) {
+                    xSemaphoreGive(_fileMutex);
+                    state.mutexHeld = false;
+                }
+                return;
+            }
+        }
         
         if (state.file && state.success && upload.currentSize > 0) {
             size_t written = state.file.write(upload.buf, upload.currentSize);
             if (written != upload.currentSize) {
                 _logger.error("Write failed - expected " + String(upload.currentSize) + 
                              ", wrote " + String(written));
-                safeCopy(_fileUploadError, "Write failed - the filesystem is probably full. The previous copy of this file is gone.",
-                         sizeof(_fileUploadError));
+                // Passed the pre-check (lenient) but does not fit after all
+                setChangedFailure("Write failed - the file does not fit in the page storage.");
                 state.success = false;
             } else {
                 state.bytesWritten += written;
             }
         } else if (!state.file) {
+            // Only after the stale cleanup reset this upload's state: what it did on
+            // the device is not known here, so the reason makes no claim about it
             _logger.error("File handle invalid during write");
             safeCopy(_fileUploadError, "Upload failed - file not open.", sizeof(_fileUploadError));
             state.success = false;
@@ -1560,17 +1747,16 @@ void WebServerManager::handleFileUpload() {
         // checked: LittleFS can lose the last block at close when it is full, and
         // File::close() reports nothing
         if (_fileUploadError[0] == '\0' && state.bytesWritten == 0) {
-            // open("w") has already truncated the file, and it is removed below
-            safeCopy(_fileUploadError, state.opened ? "No data received. The previous copy of this file is gone."
-                                                    : "No data received.", sizeof(_fileUploadError));
+            // Empty file: no data chunk came, so nothing was removed or opened
+            setChangedFailure("No data received.");
         }
         if (_fileUploadError[0] == '\0' && state.success && !verifyUploadedFile(state.filename, state.bytesWritten)) {
-            safeCopy(_fileUploadError, "The file is incomplete on the device - the filesystem is probably full. "
-                                       "The previous copy of this file is gone.", sizeof(_fileUploadError));
+            // Removed below, like any failed upload
+            setChangedFailure("The stored file came out incomplete (not enough space).");
         }
         bool uploadOk = state.success && state.bytesWritten > 0 && _fileUploadError[0] == '\0';
         if (!uploadOk && _fileUploadError[0] == '\0') {
-            safeCopy(_fileUploadError, "Upload failed.", sizeof(_fileUploadError));  // not expected: every failure records a reason
+            setChangedFailure("Upload failed.");  // not expected: every failure records a reason
         }
 
         if (uploadOk) {
@@ -1579,24 +1765,29 @@ void WebServerManager::handleFileUpload() {
             _fileUploadSuccess = true;
         } else {
             _logger.error("Upload failed: " + state.filename + " - " + String(_fileUploadError));
-            // Remove only a file this upload opened (and so truncated). A refused upload
-            // (bad name, busy, no filesystem, open failed) never touched the file on the
+            // Remove only what this upload changed (old copy removed, file created). A
+            // refused upload (bad name, busy, no filesystem, too large, not the real
+            // file, remove failed) or an empty one never touched the file on the
             // device, so it is left as it is.
-            if (state.opened && StorageStatus::fsMounted()) LittleFS.remove("/" + state.filename);
+            if (state.fileChanged && StorageStatus::fsMounted()) LittleFS.remove("/" + state.filename);
         }
         
         // Reset state for next upload
         state.reset();
         
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
-        _logger.warn("Upload aborted: " + state.filename);
+        // No reply goes out (below), so the log says what is on the device now
+        _logger.warn("Upload aborted: " + state.filename +
+                     (!state.fileChanged ? String("") :
+                      state.hadOldCopy ? String(" - the previous copy was removed, the file is not on the device now")
+                                       : String(" - the partial file was removed")));
         
-        // Close and delete partial file
+        // Close and delete what this upload left (partial file)
         if (state.file) {
             state.file.close();
             state.file = File();
-            LittleFS.remove("/" + state.filename);
         }
+        if (state.fileChanged && StorageStatus::fsMounted()) LittleFS.remove("/" + state.filename);
         
         // Release mutex
         if (state.mutexHeld && _fileMutex != NULL) {
@@ -2144,16 +2335,6 @@ String WebServerManager::generateProgressBarHTML() {
 // AUTHENTICATION METHODS
 // =============================================================================
 
-const char* WebServerManager::getLoginUser() {
-    // Returns pointer to internal buffer — only called from web server task (single-threaded access)
-    static char buf[33];
-    if (_loginUserMutex != NULL && xSemaphoreTake(_loginUserMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        safeCopy(buf, _loginUser, sizeof(buf));
-        xSemaphoreGive(_loginUserMutex);
-    }
-    return buf;
-}
-
 bool WebServerManager::setLoginUser(const char* loginUser) {
     if (_loginUserMutex != NULL && xSemaphoreTake(_loginUserMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         safeCopy(_loginUser, loginUser, sizeof(_loginUser));
@@ -2161,15 +2342,6 @@ bool WebServerManager::setLoginUser(const char* loginUser) {
         return true;
     }
     return false;
-}
-
-const char* WebServerManager::getLoginPassword() {
-    static char buf[65];
-    if (_loginUserMutex != NULL && xSemaphoreTake(_loginUserMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        safeCopy(buf, _loginPassword, sizeof(buf));
-        xSemaphoreGive(_loginUserMutex);
-    }
-    return buf;
 }
 
 bool WebServerManager::setLoginPassword(const char* loginPassword) {

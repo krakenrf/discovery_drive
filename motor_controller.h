@@ -39,12 +39,6 @@ struct WindStowState {
     bool directionValid = true;   // false: wind direction unknown, AZ holds the position it had at activation
 };
 
-struct WindTrackingState {
-    bool active = false;
-    char status[64] = "Inactive";
-    float lastDirection = 0.0f;
-};
-
 class MotorSensorController {
 public:
     // I2C bus configuration (single source of truth, also used by setup() and bus recovery)
@@ -163,9 +157,7 @@ public:
     bool isMovementBlocked();
 
     // Wind tracking methods
-    WindTrackingState getWindTrackingState();
     bool isWindTrackingActive();
-    const char* getWindTrackingStatus();
 
     // Motor stop
     void forceStopMs(unsigned long ms);

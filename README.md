@@ -63,8 +63,27 @@ esptool command without running it. If flashing fails, hold the BOOT button
 while plugging in the USB cable and run the command again; afterwards
 power-cycle the rotator if it does not start by itself.
 
-To update over WiFi, use the web interface's firmware update page at
-`http://<device>/ota` instead.
+To update over WiFi instead, see "Updating over WiFi" below.
+
+## Updating over WiFi
+
+Get the files with the green "Code" button > "Download ZIP" on the GitHub
+repository page (or with `git clone`). The firmware is
+`build/esp32.esp32.esp32s3/discovery_drive.ino.bin`, and the web interface
+files are the four files in `data/`: `index.html`, `script.js`, `styles.css`
+and `Logo-Circle-Cream.png`. Do not use the browser's "Save link as" or "Save
+page as" on GitHub's file list: that saves a GitHub web page under the file's
+name, not the file itself. To download a single file, open it on GitHub and
+use its "Download raw file" button.
+
+Open `http://<device>/ota`. Under Firmware Update, choose
+`discovery_drive.ino.bin` and press "Upload Firmware". Wait for the rotator to
+restart, open `http://<device>/ota` again and, under Web Assets Update, upload
+the web interface files one at a time with "Upload File". Then reload the main
+page with Ctrl+F5.
+
+The rotator refuses a file that is a saved web page or that does not fit. A 
+refused file leaves the copy on the rotator unchanged.
 
 ## EMC test mode
 

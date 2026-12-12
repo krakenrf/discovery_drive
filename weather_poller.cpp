@@ -66,23 +66,40 @@ static void maskApiKey(const char* url, char* out, size_t outSize) {
     snprintf(out, outSize, "%.*s***%s", (int)(key + 4 - url), url, rest ? rest : "");
 }
 
-// ArduinoJson reader (any class with read()/readBytes() works) for the reply
-// body. It reads the client in small chunks without blocking and ends the
+// The API host (plain HTTP, port 80) and the size of the request target
+// buffer ("/v1/forecast.json?key=..." is at most ~135 bytes)
+static const char WEATHER_API_HOST[] = "api.weatherapi.com";
+static constexpr size_t WEATHER_PATH_SIZE = 192;
+
+// Non-blocking reader for the reply: the status line and headers are read
+// through it, then the body, as an ArduinoJson reader (any class with
+// read()/readBytes() works). It reads the client in small chunks and ends the
 // input (read() returns -1) when:
 //  - the peer has closed and everything it sent has been consumed. A read that
 //    returns 0 means nothing is buffered locally or in the socket; connected()
 //    then peeks the socket, so data that arrived meanwhile keeps it "connected"
 //    and is read on the next pass - nothing sent before the close is lost;
 //  - no data has arrived for stallMs;
-//  - the whole body has taken longer than totalMs.
-// It yields while waiting and records why it stopped. Weather task stack only.
-class ReplyBodyReader {
+//  - the current phase has taken longer than totalMs.
+// startPhase() sets new limits, counted from then (headers, then body); bytes
+// already buffered carry over to the next phase. It yields while waiting and
+// records why it stopped. Weather task stack only.
+class ReplyReader {
 public:
     enum StopReason { NONE = 0, CLOSED, STALLED, TOO_SLOW };
 
-    ReplyBodyReader(NetworkClient& client, unsigned long stallMs, unsigned long totalMs)
-        : _client(client), _stallMs(stallMs), _totalMs(totalMs),
-          _startMs(millis()), _lastDataMs(_startMs) {}
+    ReplyReader(NetworkClient& client, unsigned long stallMs, unsigned long totalMs)
+        : _client(client) {
+        startPhase(stallMs, totalMs);
+    }
+
+    void startPhase(unsigned long stallMs, unsigned long totalMs) {
+        _stallMs = stallMs;
+        _totalMs = totalMs;
+        _startMs = millis();
+        _lastDataMs = _startMs;
+        _stop = NONE;
+    }
 
     int read() {
         if (_pos == _len && !refill()) return -1;
@@ -145,6 +162,54 @@ private:
         }
     }
 };
+
+// "HTTP/1.1 200 OK" -> 200. False if line is not an HTTP status line.
+static bool parseStatusLine(const char* line, int& status) {
+    if (strncmp(line, "HTTP/", 5) != 0) return false;
+    const char* p = line + 5;
+    while (*p != '\0' && *p != ' ') p++;  // protocol version
+    if (*p != ' ') return false;
+    while (*p == ' ') p++;
+    for (int i = 0; i < 3; i++) {
+        if (!isdigit((unsigned char)p[i])) return false;
+    }
+    if (p[3] != '\0' && p[3] != ' ') return false;
+    status = (p[0] - '0') * 100 + (p[1] - '0') * 10 + (p[2] - '0');
+    return status >= 100;
+}
+
+// True if line is the header `name` (any case) with a value other than
+// "identity": that body would need decoding, which is not done here. cut =
+// only the start of the line was kept; the value is then unknown, so true.
+static bool headerNeedsDecoding(const char* line, const char* name, bool cut) {
+    size_t n = strlen(name);
+    if (strncasecmp(line, name, n) != 0 || line[n] != ':') return false;
+    if (cut) return true;
+    const char* value = line + n + 1;
+    while (*value == ' ' || *value == '\t') value++;
+    size_t len = strlen(value);
+    while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t')) len--;
+    return len > 0 && !(len == 8 && strncasecmp(value, "identity", 8) == 0);
+}
+
+// Sends the GET request in one write. NetworkClient::write() waits at most 1 s
+// per try for the socket to take data and gives up after 10 tries without
+// progress, so this is bounded (~10 s); the request (~250 bytes) normally goes
+// into the empty send buffer at once. The User-Agent is the generic one the
+// core's HTTPClient sends.
+static bool sendWeatherRequest(NetworkClient& client, const char* path) {
+    char request[WEATHER_PATH_SIZE + 128];  // the fixed text below is 118 bytes
+    int len = snprintf(request, sizeof(request),
+                       "GET %s HTTP/1.0\r\n"
+                       "Host: %s\r\n"
+                       "User-Agent: ESP32HTTPClient\r\n"
+                       "Connection: close\r\n"
+                       "Accept-Encoding: identity\r\n"
+                       "\r\n",
+                       path, WEATHER_API_HOST);
+    if (len <= 0 || (size_t)len >= sizeof(request)) return false;
+    return client.write((const uint8_t*)request, (size_t)len) == (size_t)len;
+}
 
 // Parse filter for the forecast.json reply: every key path read by
 // extractCurrentWeather(), extractForecastWeather() and the "error" check.
@@ -327,37 +392,61 @@ bool WeatherPoller::shouldPollWeather() {
     return false;
 }
 
+// One fetch: a plain HTTP/1.0 GET written by hand (no HTTPClient, whose header
+// read restarts its timeout on every line and grows each line in a String
+// without limit), with a limit on every phase. Worst case, all on the weather
+// task:
+//  - DNS lookup (inside connect()): bounded by lwIP, 4 tries per DNS server
+//    over about 7 s, up to 3 servers: ~21 s. Twice that (~42 s) if the
+//    interface has a global IPv6 address (an IPv6-only lookup goes first);
+//  - TCP connect: HTTP_CONNECT_TIMEOUT_MS (15 s);
+//  - request: one write, at most ~10 s (see sendWeatherRequest());
+//  - status line + headers: WEATHER_HEADER_TOTAL_MS (10 s);
+//  - body: WEATHER_REPLY_TOTAL_MS (15 s), counted from the end of the headers.
+// About 71 s in all (~92 s with a global IPv6 address).
 bool WeatherPoller::pollWeatherData() {
-    const char* apiUrl = buildApiUrl();
-    if (apiUrl == nullptr) {
+    char path[WEATHER_PATH_SIZE];  // request target, API key included
+    if (!buildApiPath(path, sizeof(path))) {
         setErrorState("Failed to build API URL");
         return false;
     }
 
-    // Log the URL with the API key masked (the real URL buffer is left alone)
-    char logUrl[256];
-    maskApiKey(apiUrl, logUrl, sizeof(logUrl));
-    _logger.debug("Polling weather API: " + String(logUrl));
+    // Log the URL with the API key masked (the real path buffer is left alone)
+    {
+        char logUrl[256];
+        int prefix = snprintf(logUrl, sizeof(logUrl), "http://%s", WEATHER_API_HOST);
+        maskApiKey(path, logUrl + prefix, sizeof(logUrl) - prefix);
+        _logger.debug("Polling weather API: " + String(logUrl));
+    }
 
     bool success = false;
 
-    // Use a fresh WiFiClient each request to avoid stale-socket errors (-1).
-    // Stack-local client is cleaned up automatically when this function returns.
+    // A fresh client for each request (no stale sockets); every exit below
+    // stops it
     WiFiClient client;
 
-    HTTPClient http;
-    http.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-    http.setTimeout(HTTP_READ_TIMEOUT_MS);  // bounds the wait for the response headers
-    // HTTP/1.0 replies are never chunked, so the JSON parser can read the body
-    // straight from the socket
-    http.useHTTP10(true);
-
-    if (!http.begin(client, apiUrl)) {
-        setErrorState("HTTP begin failed");
+    if (!client.connect(WEATHER_API_HOST, 80, HTTP_CONNECT_TIMEOUT_MS)) {
+        client.stop();
+        setErrorState("Connection failed");
         return false;
     }
 
-    int httpResponseCode = http.GET();
+    if (!sendWeatherRequest(client, path)) {
+        client.stop();
+        setErrorState("Request send failed");
+        return false;
+    }
+
+    // The status line and headers, then the body, go through one reader, so
+    // body bytes already read with the headers reach the parser
+    ReplyReader reply(client, WEATHER_HEADER_STALL_MS, WEATHER_HEADER_TOTAL_MS);
+    int httpResponseCode = 0;
+    const char* headerError = readReplyHeaders(reply, httpResponseCode);
+    if (headerError != nullptr) {
+        client.stop();
+        setErrorState(headerError);
+        return false;
+    }
 
     if (httpResponseCode == 200) {
         // Stream-parse the reply, keeping only the fields the extract helpers
@@ -368,18 +457,17 @@ bool WeatherPoller::pollWeatherData() {
         buildResponseFilter(filter);
         JsonDocument doc(&jsonAlloc);
 
-        // The body is read through ReplyBodyReader, which ends the input at
+        // The body has its own limits, counted from here: the input ends at
         // once when the peer has closed, after WEATHER_REPLY_STALL_MS without
         // data, or when the body takes over WEATHER_REPLY_TOTAL_MS. A complete
         // reply parses fine: the parser stops at the end of the JSON document.
-        ReplyBodyReader body(http.getStream(), WEATHER_REPLY_STALL_MS, WEATHER_REPLY_TOTAL_MS);
+        reply.startPhase(WEATHER_REPLY_STALL_MS, WEATHER_REPLY_TOTAL_MS);
 
         uint32_t heapBefore = ESP.getFreeHeap();
-        DeserializationError error = deserializeJson(doc, body, DeserializationOption::Filter(filter));
+        DeserializationError error = deserializeJson(doc, reply, DeserializationOption::Filter(filter));
         uint32_t heapAfterParse = ESP.getFreeHeap();
 
-        // Done reading - free HTTP resources and the filter before extracting
-        http.end();
+        // Done reading - close the connection and free the filter before extracting
         client.stop();
         filter.clear();
 
@@ -393,12 +481,12 @@ bool WeatherPoller::pollWeatherData() {
             if (error == DeserializationError::IncompleteInput ||
                 error == DeserializationError::EmptyInput) {
                 // The input ended early - say why the reader stopped
-                switch (body.stopReason()) {
-                    case ReplyBodyReader::STALLED:
+                switch (reply.stopReason()) {
+                    case ReplyReader::STALLED:
                         snprintf(errBuf, sizeof(errBuf), "Reply stalled (no data for %lu s)",
                                  WEATHER_REPLY_STALL_MS / 1000);
                         break;
-                    case ReplyBodyReader::TOO_SLOW:
+                    case ReplyReader::TOO_SLOW:
                         snprintf(errBuf, sizeof(errBuf), "Reply too slow (over %lu s)",
                                  WEATHER_REPLY_TOTAL_MS / 1000);
                         break;
@@ -435,10 +523,10 @@ bool WeatherPoller::pollWeatherData() {
             }
         }
     } else {
-        http.end();
         client.stop();
 
-        // The detail lines follow setErrorState()'s once-per-10-min rule
+        // The detail lines follow setErrorState()'s once-per-10-min rule.
+        // Redirects (3xx) are not followed - an "HTTP error" like any other.
         if (httpResponseCode == 401) {
             if (setErrorState("Invalid API key")) {
                 _logger.error("WeatherAPI authentication failed - check API key");
@@ -447,22 +535,78 @@ bool WeatherPoller::pollWeatherData() {
             if (setErrorState("API key quota exceeded")) {
                 _logger.error("WeatherAPI quota exceeded");
             }
-        } else if (httpResponseCode > 0) {
+        } else {
             char errBuf[64];
             snprintf(errBuf, sizeof(errBuf), "HTTP error: %d", httpResponseCode);
             if (setErrorState(errBuf)) {
                 _logger.error("WeatherAPI HTTP error: " + String(httpResponseCode));
             }
-        } else {
-            char errBuf[64];
-            snprintf(errBuf, sizeof(errBuf), "Network error: %d", httpResponseCode);
-            if (setErrorState(errBuf)) {
-                _logger.error("WeatherAPI network error: " + String(httpResponseCode));
-            }
         }
     }
 
     return success;
+}
+
+// Reads the status line and the header lines up to the blank line that ends
+// them, through reader (its limits set by the caller). Only the first
+// WEATHER_HEADER_LINE_MAX bytes of a line are kept in a fixed buffer; the rest
+// of a longer header line is read and skipped, so one long header (a CDN can
+// add one at any time) does not fail the fetch. An over-long status line is
+// "Malformed reply", and more than WEATHER_HEADER_BYTES_MAX bytes in all (every
+// byte counts, skipped or not) is an error. Header values are not used, except
+// that a reply that would need decoding (Transfer-Encoding or Content-Encoding
+// other than identity, or one of those two cut short) is refused.
+// Returns nullptr with the HTTP status in status, or the error text for
+// setErrorState(). Weather task only.
+const char* WeatherPoller::readReplyHeaders(ReplyReader& reader, int& status) {
+    char line[WEATHER_HEADER_LINE_MAX + 1];
+    size_t len = 0;           // bytes kept in line
+    size_t lineBytes = 0;     // bytes of this line before its LF, kept or skipped
+    int prev = -1;            // the byte before the LF
+    size_t total = 0;         // bytes read so far, line endings included
+    bool statusLine = true;
+    status = 0;
+
+    for (;;) {
+        int c = reader.read();
+        if (c < 0) {
+            bool closed = (reader.stopReason() == ReplyReader::CLOSED);
+            if (total == 0) {
+                return closed ? "No reply (connection closed)" : "No reply (headers timed out)";
+            }
+            return closed ? "Reply cut off (connection closed in headers)" : "Reply headers too slow";
+        }
+        if (++total > WEATHER_HEADER_BYTES_MAX) {
+            return "Reply headers too large";
+        }
+        if (c != '\n') {
+            if (len < WEATHER_HEADER_LINE_MAX) {
+                line[len++] = (char)c;
+            }
+            lineBytes++;
+            prev = c;
+            continue;
+        }
+        bool crlf = (prev == '\r');
+        if (crlf && len == lineBytes) len--;               // the CR was kept: drop it
+        bool cut = (lineBytes - (crlf ? 1 : 0)) > len;      // part of the line was skipped
+        line[len] = '\0';
+
+        if (statusLine) {
+            if (cut || !parseStatusLine(line, status)) {
+                return "Malformed reply";
+            }
+            statusLine = false;
+        } else if (len == 0) {
+            return nullptr;  // blank line: end of the headers
+        } else if (headerNeedsDecoding(line, "Transfer-Encoding", cut) ||
+                   headerNeedsDecoding(line, "Content-Encoding", cut)) {
+            return "Unsupported reply encoding";
+        }
+        len = 0;
+        lineBytes = 0;
+        prev = -1;
+    }
 }
 
 
@@ -1121,15 +1265,14 @@ float WeatherPoller::getLongitude() {
     return _longitude.load();
 }
 
-const char* WeatherPoller::getApiKey() {
-    // Returns pointer to mutex-protected buffer — caller must use immediately or copy
-    static char key[65];
-    key[0] = '\0';
+// Copies the API key into out ("" if the key's lock cannot be taken)
+void WeatherPoller::getApiKey(char* out, size_t outSize) {
+    if (out == nullptr || outSize == 0) return;
+    out[0] = '\0';
     if (_apiKeyMutex != NULL && xSemaphoreTake(_apiKeyMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        safeCopy(key, _apiKey, sizeof(key));
+        safeCopy(out, _apiKey, outSize);
         xSemaphoreGive(_apiKeyMutex);
     }
-    return key;
 }
 
 bool WeatherPoller::isLocationConfigured() {
@@ -1139,7 +1282,9 @@ bool WeatherPoller::isLocationConfigured() {
 }
 
 bool WeatherPoller::isApiKeyConfigured() {
-    return isValidApiKey(getApiKey());
+    char key[sizeof(_apiKey)];
+    getApiKey(key, sizeof(key));
+    return isValidApiKey(key);
 }
 
 bool WeatherPoller::isFullyConfigured() {
@@ -1172,16 +1317,16 @@ bool WeatherPoller::isDataValid() {
     return valid;
 }
 
-const char* WeatherPoller::getLastError() {
-    static char error[128];
-    error[0] = '\0';
+// Copies the last error text into out ("" if there is none or the data's
+// lock cannot be taken)
+void WeatherPoller::getLastError(char* out, size_t outSize) {
+    if (out == nullptr || outSize == 0) return;
+    out[0] = '\0';
 
     if (_weatherDataMutex != NULL && xSemaphoreTake(_weatherDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        safeCopy(error, _weatherData.errorMessage, sizeof(error));
+        safeCopy(out, _weatherData.errorMessage, outSize);
         xSemaphoreGive(_weatherDataMutex);
     }
-
-    return error;
 }
 
 unsigned long WeatherPoller::getLastUpdateTime() {
@@ -1249,22 +1394,22 @@ bool WeatherPoller::isThunderstormCode(int code) {
 // UTILITY METHODS
 // =============================================================================
 
-const char* WeatherPoller::buildApiUrl() {
-    if (!isFullyConfigured()) {
-        return nullptr;
+// Writes the request target ("/v1/forecast.json?key=...") into out, from one
+// copy of the key and one read of the location. False if either is not valid
+// or out is too small.
+bool WeatherPoller::buildApiPath(char* out, size_t outSize) {
+    char apiKey[sizeof(_apiKey)];
+    getApiKey(apiKey, sizeof(apiKey));
+    float lat = _latitude.load();
+    float lon = _longitude.load();
+    if (!isValidApiKey(apiKey) || !isValidCoordinate(lat, lon)) {
+        return false;
     }
 
-    const char* apiKey = getApiKey();
-    if (apiKey[0] == '\0') {
-        return nullptr;
-    }
-
-    static char url[256];
-    snprintf(url, sizeof(url),
-             "http://api.weatherapi.com/v1/forecast.json?key=%s&q=%.6f,%.6f&days=2&aqi=no&alerts=no",
-             apiKey, _latitude.load(), _longitude.load());
-
-    return url;
+    int len = snprintf(out, outSize,
+                       "/v1/forecast.json?key=%s&q=%.6f,%.6f&days=2&aqi=no&alerts=no",
+                       apiKey, lat, lon);
+    return len > 0 && (size_t)len < outSize;
 }
 
 float WeatherPoller::validateWindSpeed(float speed) {
@@ -1325,13 +1470,6 @@ void WeatherPoller::formatWeatherApiTime(const char* apiTime, char* out, size_t 
 
     const char* timePart = space + 1;  // "14:30"
     snprintf(out, outSize, "%s (local)", timePart);
-}
-
-const char* WeatherPoller::getRelativeUpdateTime() {
-    static char buf[24];
-    WeatherData data = getWeatherData();
-    safeCopy(buf, data.lastUpdateTime, sizeof(buf));
-    return buf;
 }
 
 bool WeatherPoller::isValidCoordinate(float lat, float lon) {
