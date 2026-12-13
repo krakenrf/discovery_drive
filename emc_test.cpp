@@ -344,12 +344,49 @@ void EmcTestMode::setupRoutes() {
     });
 }
 
+// In EMC test mode run() never returns, so the ProcessSerial task (SerialManager) is
+// never created and its RESET_WEB_PW does nothing, while this page still uses the
+// normal web login: a forgotten login would lock it. So the web task reads serial
+// lines itself and handles RESET_WEB_PW (same match as SerialManager); other lines
+// are ignored, and an overlong line is dropped. It runs in the same task as
+// checkAuth(), so clearing the login needs no lock.
+void EmcTestMode::pollSerialForLoginReset() {
+    while (Serial.available() > 0) {
+        char c = (char)Serial.read();
+        if (c != '\n' && c != '\r') {
+            if (_serialLineLen < sizeof(_serialLine) - 1) {
+                _serialLine[_serialLineLen++] = c;
+            } else {
+                _serialLineTooLong = true;
+            }
+            continue;
+        }
+        // End of a line
+        _serialLine[_serialLineLen] = '\0';
+        bool tooLong = _serialLineTooLong;
+        _serialLineLen = 0;
+        _serialLineTooLong = false;
+        if (tooLong) continue;
+        String line(_serialLine);
+        line.trim();
+        if (!line.startsWith("RESET_WEB_PW")) continue;
+
+        _preferences.putString("loginUser", "");
+        _preferences.putString("loginPassword", "");
+        _loginUser[0] = '\0';
+        _loginPassword[0] = '\0';
+        _logger.info("Web Interface Password Reset! (EMC test mode)");
+        Serial.println("Web login cleared - the EMC test page is open now, no login needed");
+    }
+}
+
 void EmcTestMode::WebTask(void* param) {
     EmcTestMode* self = static_cast<EmcTestMode*>(param);
     TickType_t xLastWakeTime = xTaskGetTickCount();
     const TickType_t xFrequency = 20 / portTICK_PERIOD_MS;
     for (;;) {
         self->_server->handleClient();
+        self->pollSerialForLoginReset();
         vTaskDelayUntil(&xLastWakeTime, xFrequency);
     }
 }

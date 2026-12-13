@@ -64,8 +64,9 @@ public:
     // Setpoint and angle access methods
     float getSetPointAz();
     float getSetPointEl();
-    void setSetPointAz(float setpoint_az);
-    void setSetPointEl(float setpoint_el);
+    // External setpoint commands: true when accepted, false when refused (see the .cpp)
+    bool setSetPointAz(float setpoint_az);
+    bool setSetPointEl(float setpoint_el);
     void setErrorAz(float value);
     void setErrorEl(float value);
 
@@ -833,8 +834,8 @@ private:
     void setWindTrackingActive(bool active);
 
     // Internal setpoint methods (bypass manual command tracking)
-    void setSetPointAzInternal(float setpoint_az);
-    void setSetPointElInternal(float setpoint_el);
+    bool setSetPointAzInternal(float setpoint_az);
+    bool setSetPointElInternal(float setpoint_el);
 
     // Direction lock internal method
     void updateDirectionLock(float setpoint_az, float setpoint_el,

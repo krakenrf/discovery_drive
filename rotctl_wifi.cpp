@@ -19,6 +19,7 @@
  // Implements the Rotctl NET Protocol
 
 #include "rotctl_wifi.h"
+#include "restart_request.h"
 
 RotctlWifi::RotctlWifi(Preferences& prefs, MotorSensorController& motorSensorCtrl, Logger& logger)
     : _preferences(prefs), _motorSensorCtrl(motorSensorCtrl), _logger(logger) {
@@ -169,8 +170,9 @@ void RotctlWifi::handleClientCommands() {
             _logger.info("SAFE MODE - reset command blocked (rotctl WiFi)");
             _rotator_client.print("RPRT -1\n");
         } else {
-            handleResetCommand();
+            // Reply first: handleResetCommand() does not return
             _rotator_client.print("RPRT 0\n");
+            handleResetCommand();
         }
     } else if (request == "K" || request == "\\park") {
         if (_motorSensorCtrl.isHardStop()) {
@@ -180,8 +182,7 @@ void RotctlWifi::handleClientCommands() {
             _logger.info("SAFE MODE - park command blocked (rotctl WiFi)");
             _rotator_client.print("RPRT -1\n");
         } else {
-            handleParkCommand();
-            _rotator_client.print("RPRT 0\n");
+            _rotator_client.print(handleParkCommand() ? "RPRT 0\n" : "RPRT -1\n");
         }
     } else if (request == "_" || request == "\\get_info") {
         _rotator_client.print("Discovery Drive V1.0\n");
@@ -327,13 +328,15 @@ void RotctlWifi::handlePositionCommand(const String& request) {
     az = cleanupAzimuth(az);
     el = cleanupElevation(el);
     
-    _motorSensorCtrl.setSetPointAz(az);
-    _motorSensorCtrl.setSetPointEl(el);
+    // RPRT 0 only when both setpoints were accepted (refused e.g. during a wind stow
+    // or an over-power backoff; the setter logs why)
+    bool azOk = _motorSensorCtrl.setSetPointAz(az);
+    bool elOk = _motorSensorCtrl.setSetPointEl(el);
     
     _logger.debug("Parsed Azimuth: " + String(_motorSensorCtrl.getSetPointAz(), 2) +
                   ", Elevation: " + String(_motorSensorCtrl.getSetPointEl(), 2));
     
-    _rotator_client.print("RPRT 0\n");
+    _rotator_client.print((azOk && elOk) ? "RPRT 0\n" : "RPRT -1\n");
 }
 
 void RotctlWifi::handleGetPositionCommand() {
@@ -361,17 +364,28 @@ void RotctlWifi::handleStopCommand() {
     _motorSensorCtrl.haltMotion("rotctl");
 }
 
+// rotctl R, after its reply: close this client and the rotctl port, then restart
+// through the web task (RestartRequest), which closes its connections first. Does
+// not return.
 void RotctlWifi::handleResetCommand() {
-    // Soft reset - reinitialize the controller
     _logger.info("Rotator reset requested");
-    ESP.restart();
+    // Drop anything else the client sent: closing with unread data sends a reset,
+    // which can make the client lose the reply
+    _rotator_client.clear();
+    disconnectClient();
+    _rotator_server->end();
+    _listening = false;
+    RestartRequest::restartFromTask();
 }
 
-void RotctlWifi::handleParkCommand() {
+// rotctl K: true when both home setpoints were accepted
+bool RotctlWifi::handleParkCommand() {
     float homeEl = _motorSensorCtrl.getHomeElInternal();
-    _motorSensorCtrl.setSetPointAz(0);
-    _motorSensorCtrl.setSetPointEl(homeEl);
+    bool azOk = _motorSensorCtrl.setSetPointAz(0);
+    bool elOk = _motorSensorCtrl.setSetPointEl(homeEl);
+    if (!azOk || !elOk) return false;
     _logger.info("Parking rotator to home position (0, " + String(homeEl, 1) + ")");
+    return true;
 }
 
 float RotctlWifi::cleanupAzimuth(float az) {

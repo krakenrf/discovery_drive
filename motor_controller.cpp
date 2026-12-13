@@ -1644,29 +1644,32 @@ void MotorSensorController::updateDirectionLock(float setpoint_az, float setpoin
 // MODIFIED SETPOINT METHODS TO HANDLE WIND STOW AND TRACKING
 // =============================================================================
 
-void MotorSensorController::setSetPointAz(float value) {
+// Returns true when the setpoint was accepted (stored), false on each refusal
+// (hard stop, over-power backoff, wind stow outside cal mode, not finite, setpoint
+// state busy). Callers that answer a client (rotctl P/K) use it.
+bool MotorSensorController::setSetPointAz(float value) {
     // Refuse external setpoint changes while the hard stop is latched
     if (hardStop.load()) {
         noteHardStopRefusal("Azimuth setpoint change");
-        return;
+        return false;
     }
 
     // Block external setpoint changes during over-power backoff
     if (_overPowerBackoff) {
         _logger.warn("Azimuth setpoint change blocked - over-power backoff in progress");
-        return;
+        return false;
     }
 
     // Block external setpoint changes during wind stow (except during calibration)
     if (_windStowActive && !calMode) {
         _logger.warn("Azimuth setpoint change blocked - wind stow active");
-        return;
+        return false;
     }
 
     // Reject inf/NaN (e.g. "1e39" passes isnan() checks; fmod(inf) would give NaN)
     if (!isfinite(value)) {
         _logger.warn("Azimuth setpoint rejected - not a finite number");
-        return;
+        return false;
     }
 
     // Record manual setpoint command time and deactivate wind tracking
@@ -1684,32 +1687,37 @@ void MotorSensorController::setSetPointAz(float value) {
 
     _autoHomeActive = false;
 
-    setSetPointAzInternal(value);
+    if (!setSetPointAzInternal(value)) {
+        _logger.warn("Azimuth setpoint not stored - setpoint state busy");
+        return false;
+    }
+    return true;
 }
 
-void MotorSensorController::setSetPointEl(float value) {
+// Same return value as setSetPointAz()
+bool MotorSensorController::setSetPointEl(float value) {
     // Refuse external setpoint changes while the hard stop is latched
     if (hardStop.load()) {
         noteHardStopRefusal("Elevation setpoint change");
-        return;
+        return false;
     }
 
     // Block external setpoint changes during over-power backoff
     if (_overPowerBackoff) {
         _logger.warn("Elevation setpoint change blocked - over-power backoff in progress");
-        return;
+        return false;
     }
 
     // Block external setpoint changes during wind stow (except during calibration)
     if (_windStowActive && !calMode) {
         _logger.warn("Elevation setpoint change blocked - wind stow active");
-        return;
+        return false;
     }
 
     // Reject inf/NaN (e.g. "1e39" passes isnan() checks)
     if (!isfinite(value)) {
         _logger.warn("Elevation setpoint rejected - not a finite number");
-        return;
+        return false;
     }
 
     // Internal EL is always within -90..90 (flip mode included: internal = 90 - flip),
@@ -1733,18 +1741,26 @@ void MotorSensorController::setSetPointEl(float value) {
 
     _autoHomeActive = false;
 
-    setSetPointElInternal(value);
+    if (!setSetPointElInternal(value)) {
+        _logger.warn("Elevation setpoint not stored - setpoint state busy");
+        return false;
+    }
+    return true;
 }
 
 
-void MotorSensorController::setSetPointAzInternal(float value) {
+// The internal setters return false only when the setpoint mutex could not be taken
+// (nothing stored); internal callers ignore it, as before
+bool MotorSensorController::setSetPointAzInternal(float value) {
     if (_setPointMutex != NULL && xSemaphoreTake(_setPointMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         if (value != _setpoint_az) {
             _setpoint_az = value;
             _setPointAzUpdated = true;
         }
         xSemaphoreGive(_setPointMutex);
+        return true;
     }
+    return false;
 }
 
 // With Negative Elevation off, a negative EL setpoint is raised to 0 here, under the
@@ -1753,10 +1769,12 @@ void MotorSensorController::setSetPointAzInternal(float value) {
 // the switch is clamped here, a write before it is raised by the switch. So a caller
 // that read isExtendedElEnabled() just before the switch cannot leave a negative
 // setpoint behind.
-void MotorSensorController::setSetPointElInternal(float value) {
+bool MotorSensorController::setSetPointElInternal(float value) {
     float requested = value;
     bool raised = false;
+    bool stored = false;
     if (_setPointMutex != NULL && xSemaphoreTake(_setPointMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        stored = true;
         if (value < 0.0f && !_extendedElEnabled.load()) {
             value = 0.0f;
             raised = true;
@@ -1771,6 +1789,7 @@ void MotorSensorController::setSetPointElInternal(float value) {
     if (raised) {
         _logger.warn("EL setpoint " + String(requested, 1) + " deg raised to 0 deg (Negative Elevation is off)");
     }
+    return stored;
 }
 
 // =============================================================================

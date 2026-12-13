@@ -24,6 +24,7 @@
 #include "web_server.h"
 #include "net_ports.h"
 #include "storage_status.h"
+#include "restart_request.h"
 
 // =============================================================================
 // CONSTRUCTOR AND INITIALIZATION
@@ -309,8 +310,8 @@ bool SerialManager::processWiFiCommands(const String& input) {
         Serial.println("Then open http://192.168.4.1" + httpPortSuffix(getNetPorts(_preferences).http) +
                        " and enter new credentials under WiFi Setup.");
         Serial.flush();
-        delay(1000);
-        ESP.restart();
+        // Through the web task, so it closes its connections first (restart_request.h)
+        RestartRequest::restartFromTask();
         return true;
     }
 
@@ -336,8 +337,7 @@ bool SerialManager::processWiFiCommands(const String& input) {
         Serial.println("Then open http://" + hostname + ".local or http://<device IP> " +
                        "(hotspot mode: http://192.168.4.1).");
         Serial.flush();
-        delay(1000);
-        ESP.restart();
+        RestartRequest::restartFromTask();
         return true;
     }
 

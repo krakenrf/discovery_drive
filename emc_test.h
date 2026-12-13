@@ -91,6 +91,12 @@ private:
     void runTransmitForever();
     void runWebUiForever();
 
+    // Serial RESET_WEB_PW in the web-UI mode (see the .cpp); web task only
+    char _serialLine[32] = "";
+    size_t _serialLineLen = 0;
+    bool _serialLineTooLong = false;
+    void pollSerialForLoginReset();
+
     static void WebTask(void* param);
 #endif
 };

@@ -1884,6 +1884,18 @@ void WebServerManager::handleFileUpload() {
         state.reset();
         
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        // Nothing in progress: the core also sends ABORTED right after END when the
+        // client has gone after the file part, and END has already finished and reset
+        // this upload (the file stays as END left it). No reply goes out and the
+        // /fileupdate handler does not run, so its result is cleared all the same: a
+        // later request must not pick it up.
+        if (state.filename.length() == 0 && !state.file && !state.mutexHeld) {
+            _logger.debug("Upload request ended without a reply - no upload in progress, nothing to clean up");
+            _fileUploadSuccess = false;
+            _fileUploadError[0] = '\0';
+            return;
+        }
+
         // No reply goes out (below), so the log says what is on the device now
         _logger.warn("Upload aborted: " + state.filename + cleanupNote());
         
@@ -1931,6 +1943,7 @@ void WebServerManager::handleFirmwareUpload() {
     if (refused) return;
 
     static bool updateStarted = false;
+    static bool inProgress = false;   // START seen, END / ABORTED not yet
     static size_t totalSize = 0;
     static const size_t MAX_FIRMWARE_SIZE = 3 * 1024 * 1024; // 3MB limit
 
@@ -1942,6 +1955,7 @@ void WebServerManager::handleFirmwareUpload() {
         _firmwareUpdateSuccess = false;
         _firmwareUpdateError[0] = '\0';
         updateStarted = false;
+        inProgress = true;
         totalSize = 0;
 
         if (upload.filename != "discovery_drive.ino.bin") {
@@ -1999,8 +2013,23 @@ void WebServerManager::handleFirmwareUpload() {
             safeCopy(_firmwareUpdateError, "Firmware update was not started. Upload may have been invalid.", sizeof(_firmwareUpdateError));
         }
         updateStarted = false;
+        inProgress = false;
 
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        // ABORTED right after END (client gone after the file part): END has finished
+        // the update, so "aborted" would be wrong. No reply goes out and the /firmware
+        // handler (and its restart) does not run, so the result is not kept for a
+        // later request.
+        if (!inProgress) {
+            if (_firmwareUpdateSuccess) {
+                _logger.warn("Firmware received, but the client disconnected before the reply - "
+                             "the new firmware runs after the next restart");
+            }
+            _firmwareUpdateSuccess = false;
+            _firmwareUpdateError[0] = '\0';
+            return;
+        }
+        inProgress = false;
         _logger.debug("Firmware upload aborted");
         safeCopy(_firmwareUpdateError, "Firmware upload was aborted.", sizeof(_firmwareUpdateError));
         if (updateStarted) {
@@ -2103,13 +2132,10 @@ bool WebServerManager::isRequestAuthorized() {
 //  3. Close the listening socket: lwIP resets the connections it has accepted that
 //     the server has not taken yet, and new attempts are refused at once.
 //  4. Wait as before, so lwIP can deliver the reply, then restart.
+// The steps are UploadAwareWebServer::closeAndRestart(), which also carries out a
+// restart requested by another task (RestartRequest).
 void WebServerManager::restartAfterResponse() {
-    NetworkClient& client = server->client();
-    client.clear();
-    client.stop();
-    server->close();
-    delay(1000);
-    ESP.restart();
+    server->closeAndRestart();
 }
 
 // Returns true if string represents a valid float and stores result in outValue
@@ -2215,34 +2241,6 @@ static const char FALLBACK_PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 void WebServerManager::sendFallbackPage() {
     server->sendHeader("Cache-Control", "no-store");
     server->send_P(200, "text/html", FALLBACK_PAGE);
-}
-
-String WebServerManager::loadIndexHTML() {
-    if (!StorageStatus::fsMounted()) return "";
-    if (xSemaphoreTake(_fileMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        File file = LittleFS.open("/index.html", "r");
-        if (!file) {
-            xSemaphoreGive(_fileMutex);
-            return "";
-        }
-        
-        size_t fileSize = file.size();
-        String html;
-        html.reserve(fileSize + 500);
-        
-        const size_t bufSize = 512;
-        char buf[bufSize];
-        while (file.available()) {
-            size_t bytesRead = file.readBytes(buf, bufSize - 1);
-            buf[bytesRead] = 0;
-            html += buf;
-        }
-
-        file.close();
-        xSemaphoreGive(_fileMutex);
-        return html;
-    }
-    return "";
 }
 
 // After an upload: false only when the file is missing or its size on the device

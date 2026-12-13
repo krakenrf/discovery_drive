@@ -59,7 +59,7 @@ private:
     void handleGetPositionCommand();
     void handleStopCommand();
     void handleResetCommand();
-    void handleParkCommand();
+    bool handleParkCommand();
     void handleDumpStateCommand();
     void handleDumpCapsCommand();
     void disconnectClient();

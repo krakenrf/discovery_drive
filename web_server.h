@@ -38,16 +38,37 @@
 #include "rotctl_wifi.h"
 #include "logger.h"
 #include "weather_poller.h"
+#include "restart_request.h"
 
-// The core WebServer plus hasUpload(). Core 3.3.5 calls a route's upload callback
-// (/fileupdate, /firmware) for any POST to it that is not multipart/form-data, through
-// its raw-body path (RAW_START/WRITE/END), and then there is no upload object:
-// upload() would dereference a null pointer and crash the firmware. The upload
-// callbacks return at once when hasUpload() is false.
+// The core WebServer plus hasUpload() and the restart handling.
+// hasUpload(): core 3.3.5 calls a route's upload callback (/fileupdate, /firmware)
+// for any POST to it that is not multipart/form-data, through its raw-body path
+// (RAW_START/WRITE/END), and then there is no upload object: upload() would
+// dereference a null pointer and crash the firmware. The upload callbacks return at
+// once when hasUpload() is false.
 class UploadAwareWebServer : public WebServer {
 public:
     using WebServer::WebServer;
     bool hasUpload() const { return (bool)_currentUpload; }
+
+    // A restart asked for by another task (RestartRequest: serial WIFI_RESET /
+    // PORTS_RESET, rotctl R) is carried out here, in the web task, between requests.
+    // The sketch calls server->handleClient() through this class, so this runs.
+    void handleClient() override {
+        if (RestartRequest::pending()) closeAndRestart();
+        WebServer::handleClient();
+    }
+
+    // Close the current connection and the listening socket, wait 1 s, restart
+    // (see WebServerManager::restartAfterResponse() for why). Does not return.
+    void closeAndRestart() {
+        NetworkClient& current = client();
+        current.clear();
+        current.stop();
+        close();
+        delay(1000);
+        ESP.restart();
+    }
 };
 
 class WebServerManager {
@@ -65,7 +86,6 @@ public:
     String createRestartResponse(const String& title, const String& message);
     // cacheControl goes out only with a served file; a 404 or 503 is sent no-store
     void handleStaticFile(const String& filePath, const String& contentType, const char* cacheControl = nullptr);
-    String loadIndexHTML();
 
     // Authentication setters: return false if the login mutex could not be taken
     // (nothing changed); safe from any task (serial RESET_WEB_PW uses them)
