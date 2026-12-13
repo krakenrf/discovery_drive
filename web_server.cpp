@@ -21,11 +21,27 @@
 #include "net_ports.h"
 #include "storage_status.h"
 #include <errno.h>
+#include <esp_random.h>
 
 // Rounding helpers — control JSON precision without String heap allocations
 static inline float r2(float v) { return roundf(v * 100.0f) / 100.0f; }
 static inline float r1(float v) { return roundf(v * 10.0f) / 10.0f; }
 static inline float r3(float v) { return roundf(v * 1000.0f) / 1000.0f; }
+
+// A request argument as an unsigned 32-bit number: digits only, 1..10 characters,
+// at most 4294967295 (the web log position and boot id in /status)
+static bool parseUint32Digits(const String& text, uint32_t& value) {
+    if (text.length() < 1 || text.length() > 10) return false;
+    uint64_t v = 0;
+    for (unsigned int i = 0; i < text.length(); i++) {
+        char c = text[i];
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (uint64_t)(c - '0');
+    }
+    if (v > 0xFFFFFFFFull) return false;
+    value = (uint32_t)v;
+    return true;
+}
 
 // =============================================================================
 // CONSTRUCTOR AND INITIALIZATION
@@ -42,7 +58,16 @@ WebServerManager::WebServerManager(Preferences& prefs, MotorSensorController& mo
 }
 
 void WebServerManager::begin() {
-    int httpPort = getNetPorts(preferences).http;
+    NetPorts ports = getNetPorts(preferences);
+    int httpPort = ports.http;
+
+    // STOP lane port and token, set before either server starts (the token is
+    // 64 random bits; begin() runs after the WiFi start, so the radio feeds the
+    // hardware random number generator)
+    _stopPort = ports.stop;
+    snprintf(_stopToken, sizeof(_stopToken), "%08lx%08lx",
+             (unsigned long)esp_random(), (unsigned long)esp_random());
+
     server = new UploadAwareWebServer(httpPort);
 
     // Data replies are not stored by the browser: "Cache-Control: no-store" on every
@@ -81,6 +106,95 @@ void WebServerManager::begin() {
 
     server->begin();
     _logger.info("HTTP server started on port " + String(httpPort));
+
+    beginStopLane(_stopPort);
+}
+
+// =============================================================================
+// STOP LANE
+// =============================================================================
+
+// A second, plain core WebServer for the page's STOP and HARD STOP (see web_server.h).
+// The page sends each to both servers; both actions are safe to receive twice. The
+// lane checks no web login: its token is only readable through /status, behind the
+// gate. Its replies carry "Access-Control-Allow-Origin: *" (enableCORS()), because
+// the page (main port) is another origin; the page sends a form-encoded POST, a
+// CORS "simple request", so there is no preflight.
+void WebServerManager::beginStopLane(int port) {
+    _stopLane = new WebServer(port);
+    _stopLane->enableCORS(true);
+
+    // STOP: never refused (safe mode, hard stop); does not latch
+    _stopLane->on("/stopMotors", HTTP_POST, [this]() {
+        if (!checkStopLaneToken()) return;
+        msc.haltMotion("web stop lane");
+        _stopLane->send(204);
+    });
+
+    // HARD STOP on (release only on the main server)
+    _stopLane->on("/hardStopOn", HTTP_POST, [this]() {
+        if (!checkStopLaneToken()) return;
+        msc.setHardStop(true, "web stop lane");
+        _stopLane->send(200, "text/plain", "Hard stop ON");
+    });
+
+    _stopLane->onNotFound([this]() {
+        _stopLane->send(404, "text/plain", "Not found");
+    });
+
+    _stopLane->begin();
+    _logger.info("STOP lane web server started on port " + String(port));
+
+    xTaskCreatePinnedToCore(
+        stopLaneTask
+        ,  "Web Stop Lane"
+        ,  6144
+        ,  this
+        ,  1   // Priority (same as the main web task)
+        ,  NULL
+        ,  1   // Core
+    );
+}
+
+// Lane task: the token check. Constant time over the token length, so the reply
+// time does not tell how much of a guess was right. A wrong or missing token gets
+// 403; the WARN is logged at most every STOP_LANE_WARN_MS.
+bool WebServerManager::checkStopLaneToken() {
+    const String& given = _stopLane->arg("t");
+    bool ok = (given.length() == STOP_TOKEN_LEN);
+    if (ok) {
+        uint8_t diff = 0;
+        for (size_t i = 0; i < STOP_TOKEN_LEN; i++) {
+            diff |= (uint8_t)given[i] ^ (uint8_t)_stopToken[i];
+        }
+        ok = (diff == 0);
+    }
+    if (ok) return true;
+
+    unsigned long now = millis();
+    if (_stopLaneWarnMs == 0 || now - _stopLaneWarnMs >= STOP_LANE_WARN_MS) {
+        _stopLaneWarnMs = (now == 0) ? 1 : now;
+        _logger.warn("STOP lane: request to " + _stopLane->uri() + " from " +
+                     _stopLane->client().remoteIP().toString() + " refused - token missing or wrong");
+    }
+    _stopLane->send(403, "text/plain", "Stop token missing or wrong");
+    return false;
+}
+
+void WebServerManager::stopLaneTask(void* param) {
+    WebServerManager* self = static_cast<WebServerManager*>(param);
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    const TickType_t xFrequency = 20 / portTICK_PERIOD_MS;
+    for (;;) {
+        // WiFi switched off: nothing to serve (as the sketch's web task does)
+        if (self->wifiManager.wifiDisabled.load()) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            xLastWakeTime = xTaskGetTickCount();
+            continue;
+        }
+        self->_stopLane->handleClient();
+        vTaskDelayUntil(&xLastWakeTime, xFrequency);
+    }
 }
 
 // =============================================================================
@@ -1017,6 +1131,18 @@ void WebServerManager::setupAPIRoutes() {
         doc["lowVoltageHold"] = (int)msc.lowVoltageHold.load();
         doc["lowVoltageHoldCount"] = msc.lowVoltageHoldCount.load();
         doc["hardStop"] = msc.isHardStop();
+        // STOP lane (second port) for the page's STOP / HARD STOP: port and per-boot token
+        doc["stopPort"] = _stopPort;
+        doc["stopToken"] = (const char*)_stopToken;
+        // ... and the address this browser reached (station or hotspot), which the page
+        // uses for the lane when it was opened by a .local name: a browser can take
+        // seconds to resolve that name again for a connection to a new port. IPv4 only:
+        // the core listens on a dual-stack IPv6 socket, and localIP() reports an IPv4
+        // connection (an IPv4-mapped address there) as IPv4 (NetworkClient::localIP()).
+        IPAddress hereIp = server->client().localIP();
+        if (hereIp.type() == IPv4 && (uint32_t)hereIp != 0) {
+            doc["stopHost"] = hereIp.toString();
+        }
         doc["i2cErrorCount_az"] = msc.i2cErrorCount_az.load();
         doc["i2cErrorCount_el"] = msc.i2cErrorCount_el.load();
         doc["i2cBusRecoveries"] = msc.i2cBusRecoveries.load();
@@ -1044,10 +1170,31 @@ void WebServerManager::setupAPIRoutes() {
         doc["currentDraw"] = r2(ina219Manager.getCurrent() / 1000);
         doc["rotatorPowerDraw"] = r2(ina219Manager.getPower());
 
-        // Log messages — circular buffer is already bounded, no truncation needed
+        // Log lines, read by position without removing anything (Logger::getLogSince()),
+        // so a reply that is lost (e.g. a poll the browser gave up on, served later) or
+        // a second tab does not lose lines: the page sends the position it has (lp)
+        // with the boot id it came with (lb); a position from another boot, or none
+        // that parses, reads from the oldest line held. The reply gives the next
+        // position and the boot id, and logMissed (bytes) when lines were overwritten
+        // before this reader got them. Without lp (an older cached page, curl): the
+        // shared cursor of getNewLogMessages(). The buffer is bounded (4 KB), no
+        // truncation needed.
         {
-            String logMsgs = _logger.getNewLogMessages();
+            uint32_t logBoot = _logger.getLogBootId();
+            uint32_t logPos = 0, logMissed = 0;
+            String logMsgs;
+            if (server->hasArg("lp")) {
+                uint32_t lp = 0, lb = 0;
+                if (!parseUint32Digits(server->arg("lp"), lp)) lp = 0;
+                if (!parseUint32Digits(server->arg("lb"), lb) || lb != logBoot) lp = 0;
+                logMsgs = _logger.getLogSince(lp, logPos, logMissed);
+            } else {
+                logMsgs = _logger.getNewLogMessages(&logPos);
+            }
             doc["newLogMessages"] = logMsgs;
+            doc["logPos"] = logPos;
+            doc["logBoot"] = logBoot;
+            if (logMissed > 0) doc["logMissed"] = logMissed;
         }
         doc["currentDebugLevel"] = _logger.getDebugLevel();
 

@@ -128,6 +128,23 @@ private:
     SemaphoreHandle_t _fileMutex = NULL;
     SemaphoreHandle_t _loginUserMutex = NULL;
 
+    // STOP lane: a second, plain web server on its own port (NetPorts::stop) and
+    // task, serving only POST /stopMotors and /hardStopOn, so the page's STOP does
+    // not wait behind the main server (one connection at a time: an idle browser
+    // connection, an upload, a slow client). Each request needs the per-boot token
+    // in the form field "t"; the page reads port and token from /status (behind
+    // the login gate). Port and token are set in begin() before either server
+    // starts and never change.
+    static constexpr size_t STOP_TOKEN_LEN = 16;                  // hex characters
+    static constexpr unsigned long STOP_LANE_WARN_MS = 10000;     // bad-token WARN interval
+    WebServer* _stopLane = nullptr;
+    int _stopPort = 0;
+    char _stopToken[STOP_TOKEN_LEN + 1] = "";
+    unsigned long _stopLaneWarnMs = 0;                            // lane task only (0 = none yet)
+    void beginStopLane(int port);
+    bool checkStopLaneToken();                                    // lane task; sends the 403 itself
+    static void stopLaneTask(void* param);
+
     // Route setup methods
     void setupStaticRoutes();
     void setupMainPageRoutes();

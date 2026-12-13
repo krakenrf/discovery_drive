@@ -31,7 +31,11 @@ needs it, including STOP and file and firmware uploads; the rotctl port does
 not use it. Rotctl over WiFi can be switched off under "Web Connection Setup"
 (it is on by default), which closes that port. If the web interface does not
 answer after the HTTP or rotctl port was changed, `PORTS_RESET` sets both back
-to the defaults (HTTP 80, rotctl 4533) and restarts.
+to the defaults (HTTP 80, rotctl 4533) and restarts. The page's STOP and HARD
+STOP buttons also send their request to a second port, normally the HTTP
+port + 1 (81 by default; `STATUS` shows it as "Stop Port"), so they get through
+while the main web server is busy, e.g. during an upload. If only the HTTP port
+is reachable (firewall, port forward), they still work through it as before.
 
 **Last resort.** Reflash the firmware from the Arduino IDE with Tools > "Erase
 All Flash Before Sketch Upload" set to Enabled. This wipes all settings,

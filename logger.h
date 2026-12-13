@@ -51,8 +51,22 @@ public:
     void setSerialOutputDisabled(bool disabled);
     bool getSerialOutputDisabled();
 
-    // Web interface methods
-    String getNewLogMessages();  // Get new messages since last call
+    // Web interface methods. The web log is read by position, without removing
+    // anything: every reader (browser tab, script) keeps its own position, so a lost
+    // reply or a second tab no longer loses lines. A position counts the bytes ever
+    // written to the web log this boot (uint32_t, wraps after 4 GB; the arithmetic
+    // is modulo 2^32).
+    // Lines written since pos, up to now; newPos = the position to ask for next time.
+    // missed = bytes between pos and the oldest byte still held (overwritten before
+    // they were read). A read that starts at the oldest byte of a full buffer skips
+    // the partial first line. A pos ahead of the log is read from the oldest byte.
+    String getLogSince(uint32_t pos, uint32_t& newPos, uint32_t& missed);
+    // For callers without a position (an older cached page, curl): what was written
+    // since the last call of this function (one shared cursor). Optionally the
+    // position after the read.
+    String getNewLogMessages(uint32_t* newPos = nullptr);
+    // Random per boot, never 0: a position is only valid with the boot id it came with
+    uint32_t getLogBootId() const { return _logBootId.load(); }
 
     // Convenience logging methods
     void error(const String& message) { logMessage(LOG_ERROR, message); }
@@ -72,11 +86,19 @@ private:
     // Thread synchronization
     SemaphoreHandle_t _logMessagesMutex = NULL;
 
-    // Web log state — fixed circular buffer (no heap fragmentation)
-    static constexpr size_t LOG_BUFFER_SIZE = 4096;
+    // Web log state — fixed circular buffer (no heap fragmentation), never cleared by
+    // a read. It holds the last min(bytes written, LOG_BUFFER_SIZE) bytes; the byte at
+    // position p is _logBuffer[p % LOG_BUFFER_SIZE]. All under _logMessagesMutex.
+    static constexpr size_t LOG_BUFFER_SIZE = 4096;   // a power of two (divides 2^32)
+    static_assert((LOG_BUFFER_SIZE & (LOG_BUFFER_SIZE - 1)) == 0, "LOG_BUFFER_SIZE must be a power of two");
     char _logBuffer[LOG_BUFFER_SIZE];
-    size_t _logWritePos = 0;    // next write position (wraps)
-    bool _logWrapped = false;   // true once buffer has wrapped
+    uint32_t _logTotal = 0;       // bytes ever written (the next write position)
+    bool _logFull = false;        // true once LOG_BUFFER_SIZE bytes were written
+    uint32_t _logLegacyPos = 0;   // getNewLogMessages() cursor
+    std::atomic<uint32_t> _logBootId{0};   // set in begin()
+
+    // getLogSince() with the mutex held
+    String readLogLocked(uint32_t pos, uint32_t& newPos, uint32_t& missed);
 
     // Utility methods
     void addToWebLog(const String& message);

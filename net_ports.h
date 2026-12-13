@@ -1,7 +1,7 @@
 /*
  * Firmware for the discovery-drive satellite dish rotator.
- * Network ports - the effective HTTP and rotctl TCP ports, shared by every
- * reader of the stored port settings.
+ * Network ports - the effective HTTP, rotctl and stop-lane TCP ports, shared by
+ * every reader of the stored port settings.
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -34,6 +34,7 @@ static constexpr int DEFAULT_ROTCTL_PORT = 4533;
 struct NetPorts {
     int http;           // effective ports: valid and different
     int rotctl;
+    int stop;           // the web server's STOP lane, derived (see stopLanePort())
     int storedHttp;     // as stored (the default when the key is missing)
     int storedRotctl;
     bool corrected;     // the stored values could not be used as they are
@@ -41,6 +42,20 @@ struct NetPorts {
 
 inline bool isValidNetPort(long port) {
     return port >= 1 && port <= 65535;
+}
+
+// The STOP lane port (a second small web server for STOP / HARD STOP, see
+// WebServerManager) is not stored and not a setting: it follows the HTTP port.
+// The first of http+1, http+2, http-1, http-2 that is within 1..65535 and is not
+// the rotctl port (81 with the defaults). Only one candidate can be the rotctl port
+// and at most two can be out of range, so one is always left.
+inline int stopLanePort(int http, int rotctl) {
+    const int offsets[] = {1, 2, -1, -2};
+    for (int offset : offsets) {
+        int port = http + offset;
+        if (isValidNetPort(port) && port != rotctl) return port;
+    }
+    return http + 1;   // not reached for valid, different http/rotctl ports
 }
 
 inline NetPorts getNetPorts(Preferences& prefs) {
@@ -54,6 +69,7 @@ inline NetPorts getNetPorts(Preferences& prefs) {
         p.rotctl = DEFAULT_ROTCTL_PORT;
     }
     p.corrected = (p.http != p.storedHttp) || (p.rotctl != p.storedRotctl);
+    p.stop = stopLanePort(p.http, p.rotctl);
     return p;
 }
 

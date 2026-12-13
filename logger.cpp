@@ -17,6 +17,7 @@
  */
 
 #include "logger.h"
+#include <esp_random.h>
 
 // =============================================================================
 // CONSTRUCTOR AND INITIALIZATION
@@ -28,6 +29,12 @@ Logger::Logger(Preferences& prefs) : _preferences(prefs) {
 void Logger::begin() {
     // Create mutex for thread-safe log access
     _logMessagesMutex = xSemaphoreCreateMutex();
+
+    // Web log boot id (never 0, the page's "no position yet"). The bootloader mixes
+    // hardware noise into the random number generator at every boot, so it differs
+    // from boot to boot even before the WiFi start.
+    uint32_t bootId = esp_random();
+    _logBootId = (bootId != 0) ? bootId : 1;
     
     // Load saved debug level from preferences
     int savedDebugLevel = _preferences.getInt("debugLevel", 1);
@@ -97,24 +104,79 @@ bool Logger::getSerialOutputDisabled() {
 // WEB INTERFACE METHODS
 // =============================================================================
 
-String Logger::getNewLogMessages() {
+// The buffer holds positions [start, total), start = total - held. Positions are
+// compared modulo 2^32: pos up to 2^31 ahead of total is "ahead" (not from this log),
+// anything else is behind total by (total - pos).
+String Logger::readLogLocked(uint32_t pos, uint32_t& newPos, uint32_t& missed) {
+    const uint32_t total = _logTotal;
+    const uint32_t held = _logFull ? (uint32_t)LOG_BUFFER_SIZE : total;
+    const uint32_t start = total - held;
+    newPos = total;
+    missed = 0;
+
+    uint32_t from = pos;
+    bool older = false;    // pos was overwritten before it was read
+    bool fromStart = false;
+    uint32_t ahead = pos - total;
+    if (ahead != 0 && ahead < 0x80000000u) {
+        fromStart = true;                      // not a position of this log (be safe)
+    } else if (total - pos > held) {
+        older = true;
+        fromStart = true;
+        missed = (total - pos) - held;
+    }
+    if (fromStart) from = start;
+
+    uint32_t len = total - from;
+    // The oldest byte of a full buffer can be in the middle of a line (the start of
+    // that line was overwritten): skip to just after the first '\n'. A position that
+    // was handed out is always at a line boundary, so pos == start is read as it is.
+    if (fromStart && _logFull) {
+        uint32_t skip = len;   // no '\n' at all: nothing complete to return
+        for (uint32_t k = 0; k < len; k++) {
+            if (_logBuffer[(from + k) % LOG_BUFFER_SIZE] == '\n') {
+                skip = k + 1;
+                break;
+            }
+        }
+        from += skip;
+        len -= skip;
+        if (older) missed += skip;
+    }
+
+    String result;
+    if (len > 0) {
+        result.reserve(len);
+        uint32_t index = from % LOG_BUFFER_SIZE;
+        uint32_t first = (uint32_t)LOG_BUFFER_SIZE - index;   // up to the end of the array
+        if (first > len) first = len;
+        result.concat(_logBuffer + index, first);
+        if (len > first) result.concat(_logBuffer, len - first);
+    }
+    return result;
+}
+
+String Logger::getLogSince(uint32_t pos, uint32_t& newPos, uint32_t& missed) {
+    newPos = pos;   // mutex busy: nothing read, the caller asks again from pos
+    missed = 0;
     String result;
     if (_logMessagesMutex != NULL && xSemaphoreTake(_logMessagesMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        if (_logWritePos > 0 || _logWrapped) {
-            if (_logWrapped) {
-                // Buffer has wrapped: old data from _logWritePos..end, then 0.._logWritePos
-                size_t tailLen = LOG_BUFFER_SIZE - _logWritePos;
-                result.reserve(LOG_BUFFER_SIZE);
-                result.concat(_logBuffer + _logWritePos, tailLen);
-                result.concat(_logBuffer, _logWritePos);
-            } else {
-                // Buffer hasn't wrapped: data from 0.._logWritePos
-                result.concat(_logBuffer, _logWritePos);
-            }
-            _logWritePos = 0;
-            _logWrapped = false;
-        }
+        result = readLogLocked(pos, newPos, missed);
         xSemaphoreGive(_logMessagesMutex);
+    }
+    return result;
+}
+
+String Logger::getNewLogMessages(uint32_t* newPos) {
+    String result;
+    if (_logMessagesMutex != NULL && xSemaphoreTake(_logMessagesMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        uint32_t next = 0, missed = 0;
+        result = readLogLocked(_logLegacyPos, next, missed);
+        _logLegacyPos = next;
+        if (newPos != nullptr) *newPos = next;
+        xSemaphoreGive(_logMessagesMutex);
+    } else if (newPos != nullptr) {
+        *newPos = 0;
     }
     return result;
 }
@@ -137,12 +199,9 @@ void Logger::addToWebLog(const String& message) {
             const char* src = parts[p];
             size_t len = lengths[p];
             for (size_t i = 0; i < len; i++) {
-                _logBuffer[_logWritePos] = src[i];
-                _logWritePos++;
-                if (_logWritePos >= LOG_BUFFER_SIZE) {
-                    _logWritePos = 0;
-                    _logWrapped = true;
-                }
+                _logBuffer[_logTotal % LOG_BUFFER_SIZE] = src[i];
+                _logTotal++;
+                if (_logTotal >= LOG_BUFFER_SIZE) _logFull = true;
             }
         }
 
