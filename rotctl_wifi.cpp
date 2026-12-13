@@ -24,14 +24,62 @@ RotctlWifi::RotctlWifi(Preferences& prefs, MotorSensorController& motorSensorCtr
     : _preferences(prefs), _motorSensorCtrl(motorSensorCtrl), _logger(logger) {
 }
 
+// The server object is always created (isInitialized() must become true, or the
+// ReadWiFi task calls begin() again); it listens only while rotctl over WiFi is on
 void RotctlWifi::begin() {
-    int port = getNetPorts(_preferences).rotctl;
-    _rotator_server = new WiFiServer(port);
+    _enabled = _preferences.getBool("rotctlOn", true);
+    _port = getNetPorts(_preferences).rotctl;
+    _rotator_server = new WiFiServer(_port);
+    if (_enabled.load()) {
+        startListening();   // on failure rotctlWifiLoop() tries again
+    } else {
+        _logger.info("rotctl over WiFi is off - TCP port " + String(_port) + " closed");
+    }
+}
+
+void RotctlWifi::setEnabled(bool on) {
+    _enabled = on;
+    _preferences.putBool("rotctlOn", on);
+    _logger.info(String("rotctl over WiFi ") + (on ? "enabled" : "disabled"));
+}
+
+// Opens the TCP port (begin() keeps the port the server was made with). On a failed
+// bind/listen the core leaves the socket open, so end() closes it; the caller tries
+// again on a later pass. One ERROR per enable.
+bool RotctlWifi::startListening() {
     _rotator_server->begin();
-    _logger.info("Rotator rotctl TCP server started on port " + String(port));
+    if (*_rotator_server) {
+        _listening = true;
+        _listenErrorLogged = false;
+        _logger.info("Rotator rotctl TCP server listening on port " + String(_port));
+        return true;
+    }
+    _rotator_server->end();
+    if (!_listenErrorLogged) {
+        _listenErrorLogged = true;
+        _logger.error("Rotator rotctl TCP server could not listen on port " + String(_port) + " - retrying");
+    }
+    return false;
 }
 
 void RotctlWifi::rotctlWifiLoop(bool serialActive, bool stellariumOn) {
+    // Switched off (setEnabled()): drop the client and close the port
+    if (!_enabled.load()) {
+        if (_clientAttached.load()) {
+            _logger.info("rotctl over WiFi switched off - disconnecting client (" + String(_clientIpText) + ")");
+            disconnectClient();
+        }
+        if (_listening) {
+            _rotator_server->end();
+            _listening = false;
+            _logger.info("rotctl over WiFi is off - TCP port " + String(_port) + " closed");
+        }
+        _listenErrorLogged = false;
+        return;
+    }
+    // Switched on (or the port could not be opened yet): open it
+    if (!_listening && !startListening()) return;
+
     // If stellarium polling is on, or serial is active, disconnect rotctl client
     if (stellariumOn || serialActive) {
         if (_clientAttached.load()) {
@@ -382,6 +430,9 @@ void RotctlWifi::disconnectClient() {
 }
 
 String RotctlWifi::getRotctlClientIP() {
+    if (!_enabled.load()) {
+        return "ROTCTL DISABLED";
+    }
     if (!_clientAttached.load()) {
         return "NO ROTCTL CONNECTION";
     }

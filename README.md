@@ -28,9 +28,10 @@ mode and prints the hotspot name and password. Other useful commands:
 `STATUS` shows the current WiFi mode and IP address, and `RESET_WEB_PW` clears
 a forgotten web interface login. When a login is set, the whole web interface
 needs it, including STOP and file and firmware uploads; the rotctl port does
-not use it. If the web interface does not answer after the HTTP or rotctl port
-was changed, `PORTS_RESET` sets both back to the defaults (HTTP 80, rotctl
-4533) and restarts.
+not use it. Rotctl over WiFi can be switched off under "Web Connection Setup"
+(it is on by default), which closes that port. If the web interface does not
+answer after the HTTP or rotctl port was changed, `PORTS_RESET` sets both back
+to the defaults (HTTP 80, rotctl 4533) and restarts.
 
 **Last resort.** Reflash the firmware from the Arduino IDE with Tools > "Erase
 All Flash Before Sketch Upload" set to Enabled. This wipes all settings,

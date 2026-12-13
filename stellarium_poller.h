@@ -56,12 +56,23 @@ private:
     std::atomic<bool> _stellariumOn = false;
     std::atomic<bool> _stellariumConnActive = false;
 
-    // Rate limit for the "unparseable position" warning (PollStellarium task only)
-    static constexpr unsigned long PARSE_WARN_INTERVAL_MS = 10000;
-    unsigned long _lastParseWarnMs = 0;
-    bool _parseWarned = false;
+    // Poll problems, logged through shouldLogPollProblem() (PollStellarium task only,
+    // so plain members). POLL_PROBLEM_NONE = nothing logged since the last good poll.
+    enum PollProblem : uint8_t {
+        POLL_PROBLEM_NONE = 0,
+        POLL_PROBLEM_WIFI,         // WiFi disconnected
+        POLL_PROBLEM_HTTP_BEGIN,   // HTTP begin failed
+        POLL_PROBLEM_HTTP_REQUEST, // HTTP request failed
+        POLL_PROBLEM_NO_DATA,      // no Az./Alt. in the response
+        POLL_PROBLEM_FORMAT,       // Az./Alt. without '/'
+        POLL_PROBLEM_NOT_USABLE    // Az./Alt. that does not parse or is out of range
+    };
+    static constexpr unsigned long POLL_PROBLEM_LOG_INTERVAL_MS = 60000;
+    PollProblem _lastLoggedProblem = POLL_PROBLEM_NONE;
+    unsigned long _lastProblemLogMs = 0;
 
     // Core functionality helpers
+    bool shouldLogPollProblem(PollProblem kind);
     bool shouldPollStellarium(bool serialActive, bool rotctlClientActive);
     bool pollStellariumData();
     bool processApiResponse(const String& payload);

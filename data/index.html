@@ -157,7 +157,7 @@
 </div>
 <div class="section-box">
 <h2>Web Connection Setup</h2>
-<p>Click a value to edit. Changing these will restart the device.</p>
+<p>Click a value to edit. Changing the hostname or a port restarts the device.</p>
 <table>
 <tr>
 <th>Parameter</th>
@@ -178,6 +178,11 @@
 <td>Rotctl Port</td>
 <td><span id="rotctl_port" class="editable" data-param="rotctl_port" data-endpoint="/setPorts" data-input-type="int" data-min="1" data-max="65535" data-confirm="Changing the port will restart the device. Continue?">Loading...</span></td>
 <td>4533</td>
+</tr>
+<tr>
+<td title="OFF closes the rotctl port, so trackers such as Gpredict cannot connect over WiFi. The web login does not protect that port.">Rotctl over WiFi</td>
+<td><span id="rotctlEnabled" class="editable" data-type="toggle" data-on-url="/rotctlOn" data-off-url="/rotctlOff">Loading...</span></td>
+<td>ON</td>
 </tr>
 </table>
 </div>

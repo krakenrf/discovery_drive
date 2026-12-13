@@ -179,8 +179,6 @@ public:
     void noteHardStopRefusal(const char* what);
 
     // Utility methods
-    int convertPercentageToSpeed(float percentage, int minSpeed);
-    int convertSpeedToPercentage(float speed, int minSpeed);
     void handleCalibrationMode();
     void handleOscillationDetection();
 
@@ -331,8 +329,12 @@ public:
     std::atomic<int> max_single_motor_el_speed = 0;
     // Max speed limits are PWM values within [0, the axis' MIN speed] (0 = full
     // speed). Set in percent (0..100) through here only: false, and nothing
-    // changed, for a value that is not finite or out of range. Saves to NVS.
+    // changed, for a value that is not finite or out of range. Saves the PWM value
+    // and the percent to NVS.
     bool setMaxSpeedPercent(bool dualMotor, bool azimuth, float percent);
+    // The percent a limit was set to (0..100). With the axis' MIN speed at 0 its PWM
+    // is 0 (full speed) whatever the percent.
+    float getMaxSpeedPercent(bool dualMotor, bool azimuth) const;
 
 private:
     // Dependencies
@@ -854,6 +856,19 @@ private:
     static const char* maxSpeedName(bool dualMotor, bool azimuth);
     // Upper bound for an axis' max speed limits: its MIN speed PWM, within 0..255
     int maxSpeedCeiling(bool azimuth) const;
+    // The percent each limit was set to, kept next to its PWM value (NVS keys
+    // "maxDMAzPct" etc.): it reads back as set and survives a MIN speed change
+    std::atomic<float> _maxDualAzPct{100.0f};
+    std::atomic<float> _maxDualElPct{100.0f};
+    std::atomic<float> _maxSingleAzPct{100.0f};
+    std::atomic<float> _maxSingleElPct{100.0f};
+    std::atomic<float>& maxSpeedPercentRef(bool dualMotor, bool azimuth);
+    static const char* maxSpeedPctKey(bool dualMotor, bool azimuth);
+    // percent -> PWM within [0, ceiling], and PWM -> whole percent (100 for ceiling 0)
+    static int maxSpeedPercentToPwm(float percent, int ceiling);
+    static float maxSpeedPwmToPercent(int pwm, int ceiling);
+    // After a MIN speed change: both limits of the axis get the PWM for their percent
+    void reapplyMaxSpeedPercents(bool azimuth);
 
     // Sensor interface methods
     float readFilteredAngle(int i2c_addr, AxisState& axis);

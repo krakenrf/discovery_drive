@@ -608,10 +608,10 @@ void SerialManager::printStatusInfo() {
     Serial.println("Tolerance AZ: " + String(_motorSensorCtrl.getMinAzTolerance(), 3) + "°");
     Serial.println("Tolerance EL: " + String(_motorSensorCtrl.getMinElTolerance(), 3) + "°");
     Serial.println("Single Motor Mode: " + String(_motorSensorCtrl.singleMotorMode ? "ON" : "OFF"));
-    Serial.println("Max Dual Motor AZ Speed: " + String(_motorSensorCtrl.convertSpeedToPercentage((float)_motorSensorCtrl.max_dual_motor_az_speed, _motorSensorCtrl.MIN_AZ_SPEED)) + "%");
-    Serial.println("Max Dual Motor EL Speed: " + String(_motorSensorCtrl.convertSpeedToPercentage((float)_motorSensorCtrl.max_dual_motor_el_speed, _motorSensorCtrl.MIN_EL_SPEED)) + "%");
-    Serial.println("Max Single Motor AZ Speed: " + String(_motorSensorCtrl.convertSpeedToPercentage((float)_motorSensorCtrl.max_single_motor_az_speed, _motorSensorCtrl.MIN_AZ_SPEED)) + "%");
-    Serial.println("Max Single Motor EL Speed: " + String(_motorSensorCtrl.convertSpeedToPercentage((float)_motorSensorCtrl.max_single_motor_el_speed, _motorSensorCtrl.MIN_EL_SPEED)) + "%");
+    Serial.println("Max Dual Motor AZ Speed: " + String(_motorSensorCtrl.getMaxSpeedPercent(true, true), 1) + "%");
+    Serial.println("Max Dual Motor EL Speed: " + String(_motorSensorCtrl.getMaxSpeedPercent(true, false), 1) + "%");
+    Serial.println("Max Single Motor AZ Speed: " + String(_motorSensorCtrl.getMaxSpeedPercent(false, true), 1) + "%");
+    Serial.println("Max Single Motor EL Speed: " + String(_motorSensorCtrl.getMaxSpeedPercent(false, false), 1) + "%");
     
     // === ADVANCED PARAMETERS ===
     Serial.println("--- Advanced Parameters ---");
@@ -639,6 +639,7 @@ void SerialManager::printStatusInfo() {
     NetPorts ports = getNetPorts(_preferences);
     Serial.println("HTTP Port: " + String(ports.http));
     Serial.println("Rotctl Port: " + String(ports.rotctl));
+    Serial.println(String("Rotctl over WiFi: ") + (_preferences.getBool("rotctlOn", true) ? "ON" : "OFF"));
     if (ports.corrected) {
         Serial.println("Stored ports invalid (HTTP " + String(ports.storedHttp) + ", rotctl " +
                        String(ports.storedRotctl) + ") - defaults in use, PORTS_RESET clears them");

@@ -970,6 +970,18 @@ void WebServerManager::setupAPIRoutes() {
         server->send(200, "text/plain", "Stellarium OFF");
     });
 
+    // rotctl over WiFi: saved by setEnabled(); the ReadWiFi task opens or closes the
+    // port on its next pass, no restart
+    server->on("/rotctlOn", HTTP_GET, [this]() {
+        rotctlWifi.setEnabled(true);
+        server->send(200, "text/plain", "Rotctl over WiFi ON");
+    });
+
+    server->on("/rotctlOff", HTTP_GET, [this]() {
+        rotctlWifi.setEnabled(false);
+        server->send(200, "text/plain", "Rotctl over WiFi OFF");
+    });
+
     // Real-time status endpoint - polled frequently, no NVS reads
     server->on("/status", HTTP_GET, [this]() {
         static DynamicJsonDocument doc(4096);
@@ -1163,6 +1175,7 @@ void WebServerManager::setupAPIRoutes() {
         NetPorts ports = getNetPorts(preferences);   // effective values (what the servers use)
         doc["http_port"] = ports.http;
         doc["rotctl_port"] = ports.rotctl;
+        doc["rotctlEnabled"] = rotctlWifi.isEnabled() ? "ON" : "OFF";
         doc["hostname"] = preferences.getString("hostname", "discoverydrive");
         // getString returns "" (not the default) when hotspot mode saved an empty SSID
         String savedSsid = preferences.getString("wifi_ssid", "");
@@ -1176,10 +1189,11 @@ void WebServerManager::setupAPIRoutes() {
         doc["passwordStatus"] = hasAuth ? "True" : "False";
 
         // Motor speed configuration
-        doc["maxDualMotorAzSpeed"] = msc.convertSpeedToPercentage((float)msc.max_dual_motor_az_speed, msc.MIN_AZ_SPEED);
-        doc["maxDualMotorElSpeed"] = msc.convertSpeedToPercentage((float)msc.max_dual_motor_el_speed, msc.MIN_EL_SPEED);
-        doc["maxSingleMotorAzSpeed"] = msc.convertSpeedToPercentage((float)msc.max_single_motor_az_speed, msc.MIN_AZ_SPEED);
-        doc["maxSingleMotorElSpeed"] = msc.convertSpeedToPercentage((float)msc.max_single_motor_el_speed, msc.MIN_EL_SPEED);
+        // The percents as set (a number: 75 stays 75)
+        doc["maxDualMotorAzSpeed"] = r1(msc.getMaxSpeedPercent(true, true));
+        doc["maxDualMotorElSpeed"] = r1(msc.getMaxSpeedPercent(true, false));
+        doc["maxSingleMotorAzSpeed"] = r1(msc.getMaxSpeedPercent(false, true));
+        doc["maxSingleMotorElSpeed"] = r1(msc.getMaxSpeedPercent(false, false));
 
         // Stellarium configuration (NVS reads)
         doc["stellariumPollingOn"] = preferences.getBool("stellariumOn", false) ? "ON" : "OFF";

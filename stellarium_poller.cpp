@@ -40,11 +40,13 @@ void StellariumPoller::runStellariumLoop(bool serialActive, bool rotctlClientAct
     // Check if Stellarium polling should be active
     if (!shouldPollStellarium(serialActive, rotctlClientActive)) {
         setStellariumConnActive(false);
+        // Not polling: the first problem after polling starts again is logged at once
+        _lastLoggedProblem = POLL_PROBLEM_NONE;
         return;
     }
 
     if (!wifiConnected) {
-        _logger.error("WiFi Disconnected");
+        if (shouldLogPollProblem(POLL_PROBLEM_WIFI)) _logger.error("Stellarium: WiFi disconnected");
         setStellariumConnActive(false);
         return;
     }
@@ -52,9 +54,28 @@ void StellariumPoller::runStellariumLoop(bool serialActive, bool rotctlClientAct
     // Attempt to poll Stellarium data
     if (pollStellariumData()) {
         setStellariumConnActive(true);
+        if (_lastLoggedProblem != POLL_PROBLEM_NONE) {
+            _logger.info("Stellarium position data OK again");
+            _lastLoggedProblem = POLL_PROBLEM_NONE;
+        }
     } else {
         setStellariumConnActive(false);
     }
+}
+
+// Poll problems repeat on every pass (every 250 ms while polling): a problem line is
+// logged when its kind differs from the last one logged, or when
+// POLL_PROBLEM_LOG_INTERVAL_MS have passed since the last logged line; otherwise it is
+// dropped. Returns true when the caller should log its line (level and text are the
+// caller's).
+bool StellariumPoller::shouldLogPollProblem(PollProblem kind) {
+    unsigned long now = millis();
+    if (kind == _lastLoggedProblem && now - _lastProblemLogMs < POLL_PROBLEM_LOG_INTERVAL_MS) {
+        return false;
+    }
+    _lastLoggedProblem = kind;
+    _lastProblemLogMs = now;
+    return true;
 }
 
 bool StellariumPoller::shouldPollStellarium(bool serialActive, bool rotctlClientActive) {
@@ -75,7 +96,7 @@ bool StellariumPoller::pollStellariumData() {
     String stellariumURL = "http://" + stellariumServerIP + ":" + stellariumServerPort + "/api/objects/info";
 
     if (!http.begin(stellariumURL)) {
-        _logger.error("HTTP begin failed for: " + stellariumURL);
+        if (shouldLogPollProblem(POLL_PROBLEM_HTTP_BEGIN)) _logger.error("HTTP begin failed for: " + stellariumURL);
         return false;
     }
 
@@ -90,7 +111,9 @@ bool StellariumPoller::pollStellariumData() {
         String payload = http.getString();
         success = processApiResponse(payload);
     } else {
-        _logger.error("HTTP request failed with code: " + String(httpResponseCode));
+        if (shouldLogPollProblem(POLL_PROBLEM_HTTP_REQUEST)) {
+            _logger.error("HTTP request failed with code: " + String(httpResponseCode));
+        }
     }
 
     http.end();
@@ -102,7 +125,7 @@ bool StellariumPoller::processApiResponse(const String& payload) {
     String azAltStr = getValue(payload, "Az./Alt.: ", " ");
     
     if (azAltStr == "") {
-        _logger.info("No Az./Alt. data found in Stellarium response");
+        if (shouldLogPollProblem(POLL_PROBLEM_NO_DATA)) _logger.info("No Az./Alt. data found in Stellarium response");
         return false;
     }
 
@@ -118,7 +141,7 @@ bool StellariumPoller::processApiResponse(const String& payload) {
     // Parse azimuth and elevation values
     int separatorIndex = azAltStr.indexOf('/');
     if (separatorIndex == -1) {
-        _logger.error("Invalid Az./Alt. format: " + azAltStr);
+        if (shouldLogPollProblem(POLL_PROBLEM_FORMAT)) _logger.error("Invalid Az./Alt. format: " + azAltStr);
         return false;
     }
 
@@ -130,10 +153,7 @@ bool StellariumPoller::processApiResponse(const String& payload) {
 
     // Never command a position that did not parse: keep the current setpoints
     if (!azOk || !elOk || !isfinite(az) || !isfinite(el) || el < -90.0f || el > 90.0f) {
-        unsigned long now = millis();
-        if (!_parseWarned || now - _lastParseWarnMs >= PARSE_WARN_INTERVAL_MS) {
-            _parseWarned = true;
-            _lastParseWarnMs = now;
+        if (shouldLogPollProblem(POLL_PROBLEM_NOT_USABLE)) {
             _logger.warn("Stellarium Az./Alt. not usable, position ignored: " + azAltStr);
         }
         return false;

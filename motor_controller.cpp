@@ -124,7 +124,10 @@ void MotorSensorController::begin() {
     max_single_motor_az_speed = _preferences.getInt("maxSMAzSpeed", 0);
     max_single_motor_el_speed = _preferences.getInt("maxSMElSpeed", 0);
     // Each limit is a PWM value within [0, the axis' MIN speed]: correct and re-save
-    // a saved value outside that range
+    // a saved value outside that range. Its percent is the saved one when that is
+    // within 0..100 and gives exactly this PWM. Otherwise (no percent saved yet, or
+    // older firmware changed the PWM since) the PWM wins and the percent is derived
+    // from it. The percent is not written here, so an upgrade changes no stored PWM.
     for (int i = 0; i < 4; i++) {
         bool dualMotor = (i < 2);
         bool azimuth = (i % 2 == 0);
@@ -138,6 +141,11 @@ void MotorSensorController::begin() {
             _logger.warn(String(maxSpeedName(dualMotor, azimuth)) + " max speed: saved PWM " + String(saved) +
                          " outside [0, " + String(ceiling) + "] - corrected to " + String(fixed));
         }
+        const char* pctKey = maxSpeedPctKey(dualMotor, azimuth);
+        float savedPct = _preferences.isKey(pctKey) ? _preferences.getFloat(pctKey, NAN) : NAN;
+        bool pctMatches = isfinite(savedPct) && savedPct >= 0.0f && savedPct <= 100.0f &&
+                          maxSpeedPercentToPwm(savedPct, ceiling) == fixed;
+        maxSpeedPercentRef(dualMotor, azimuth) = pctMatches ? savedPct : maxSpeedPwmToPercent(fixed, ceiling);
     }
     singleMotorMode = _preferences.getBool("singleMotorMode", false);
 
@@ -1739,13 +1747,29 @@ void MotorSensorController::setSetPointAzInternal(float value) {
     }
 }
 
+// With Negative Elevation off, a negative EL setpoint is raised to 0 here, under the
+// setpoint mutex. Every EL setpoint writer goes through this function, and
+// setExtendedElEnabled(false) changes the range under the same mutex: a write after
+// the switch is clamped here, a write before it is raised by the switch. So a caller
+// that read isExtendedElEnabled() just before the switch cannot leave a negative
+// setpoint behind.
 void MotorSensorController::setSetPointElInternal(float value) {
+    float requested = value;
+    bool raised = false;
     if (_setPointMutex != NULL && xSemaphoreTake(_setPointMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (value < 0.0f && !_extendedElEnabled.load()) {
+            value = 0.0f;
+            raised = true;
+        }
         if (value != _setpoint_el) {
             _setpoint_el = value;
             _setPointElUpdated = true;
         }
         xSemaphoreGive(_setPointMutex);
+    }
+    // Logged after the mutex is given back
+    if (raised) {
+        _logger.warn("EL setpoint " + String(requested, 1) + " deg raised to 0 deg (Negative Elevation is off)");
     }
 }
 
@@ -3195,44 +3219,18 @@ void MotorSensorController::setDAz(float value) {
 
 void MotorSensorController::setMinElSpeed(int value) {
     if (value >= 0 && value <= 255) {
-        int oldMin = MIN_EL_SPEED.load();
-        // Old minimum 0: every limit was PWM 0 = full speed (100 %), which
-        // convertSpeedToPercentage() would report as 0 %
-        float dualElPct = (oldMin == 0) ? 100.0f : convertSpeedToPercentage((float)max_dual_motor_el_speed, oldMin);
-        float singleElPct = (oldMin == 0) ? 100.0f : convertSpeedToPercentage((float)max_single_motor_el_speed, oldMin);
-
         MIN_EL_SPEED = value;
         _preferences.putInt("MIN_EL_SPEED", value);
-
-        int dualEl = convertPercentageToSpeed(dualElPct, value);
-        int singleEl = convertPercentageToSpeed(singleElPct, value);
-        max_dual_motor_el_speed = constrain(dualEl, 0, value);
-        max_single_motor_el_speed = constrain(singleEl, 0, value);
-        _preferences.putInt("maxDMElSpeed", max_dual_motor_el_speed);
-        _preferences.putInt("maxSMElSpeed", max_single_motor_el_speed);
-
+        reapplyMaxSpeedPercents(false);
         _logger.info("MIN_EL_SPEED set to: " + String(value));
     }
 }
 
 void MotorSensorController::setMinAzSpeed(int value) {
     if (value >= 0 && value <= 255) {
-        int oldMin = MIN_AZ_SPEED.load();
-        // Old minimum 0: every limit was PWM 0 = full speed (100 %), which
-        // convertSpeedToPercentage() would report as 0 %
-        float dualAzPct = (oldMin == 0) ? 100.0f : convertSpeedToPercentage((float)max_dual_motor_az_speed, oldMin);
-        float singleAzPct = (oldMin == 0) ? 100.0f : convertSpeedToPercentage((float)max_single_motor_az_speed, oldMin);
-
         MIN_AZ_SPEED = value;
         _preferences.putInt("MIN_AZ_SPEED", value);
-
-        int dualAz = convertPercentageToSpeed(dualAzPct, value);
-        int singleAz = convertPercentageToSpeed(singleAzPct, value);
-        max_dual_motor_az_speed = constrain(dualAz, 0, value);
-        max_single_motor_az_speed = constrain(singleAz, 0, value);
-        _preferences.putInt("maxDMAzSpeed", max_dual_motor_az_speed);
-        _preferences.putInt("maxSMAzSpeed", max_single_motor_az_speed);
-
+        reapplyMaxSpeedPercents(true);
         _logger.info("MIN_AZ_SPEED set to: " + String(value));
     }
 }
@@ -3842,14 +3840,33 @@ void MotorSensorController::cancelCalJog() {
 
 bool MotorSensorController::setMaxSpeedPercent(bool dualMotor, bool azimuth, float percent) {
     if (!isfinite(percent) || percent < 0.0f || percent > 100.0f) return false;
-    int ceiling = maxSpeedCeiling(azimuth);
-    int speed = convertPercentageToSpeed(percent, ceiling);
-    speed = constrain(speed, 0, ceiling);
+    int speed = maxSpeedPercentToPwm(percent, maxSpeedCeiling(azimuth));
     maxSpeedLimit(dualMotor, azimuth) = speed;
+    maxSpeedPercentRef(dualMotor, azimuth) = percent;
     _preferences.putInt(maxSpeedKey(dualMotor, azimuth), speed);
+    _preferences.putFloat(maxSpeedPctKey(dualMotor, azimuth), percent);
     _logger.info(String(maxSpeedName(dualMotor, azimuth)) + " max speed set to " + String(percent, 1) +
                  "% (PWM " + String(speed) + ")");
     return true;
+}
+
+float MotorSensorController::getMaxSpeedPercent(bool dualMotor, bool azimuth) const {
+    if (dualMotor) return azimuth ? _maxDualAzPct.load() : _maxDualElPct.load();
+    return azimuth ? _maxSingleAzPct.load() : _maxSingleElPct.load();
+}
+
+// The MIN speed of the axis changed: both of its limits keep their percent and get
+// the PWM for it; both keys are written, so the next boot finds them consistent
+void MotorSensorController::reapplyMaxSpeedPercents(bool azimuth) {
+    int ceiling = maxSpeedCeiling(azimuth);
+    for (int i = 0; i < 2; i++) {
+        bool dualMotor = (i == 0);
+        float percent = maxSpeedPercentRef(dualMotor, azimuth).load();
+        int speed = maxSpeedPercentToPwm(percent, ceiling);
+        maxSpeedLimit(dualMotor, azimuth) = speed;
+        _preferences.putInt(maxSpeedKey(dualMotor, azimuth), speed);
+        _preferences.putFloat(maxSpeedPctKey(dualMotor, azimuth), percent);
+    }
 }
 
 std::atomic<int>& MotorSensorController::maxSpeedLimit(bool dualMotor, bool azimuth) {
@@ -3862,6 +3879,16 @@ const char* MotorSensorController::maxSpeedKey(bool dualMotor, bool azimuth) {
     return azimuth ? "maxSMAzSpeed" : "maxSMElSpeed";
 }
 
+std::atomic<float>& MotorSensorController::maxSpeedPercentRef(bool dualMotor, bool azimuth) {
+    if (dualMotor) return azimuth ? _maxDualAzPct : _maxDualElPct;
+    return azimuth ? _maxSingleAzPct : _maxSingleElPct;
+}
+
+const char* MotorSensorController::maxSpeedPctKey(bool dualMotor, bool azimuth) {
+    if (dualMotor) return azimuth ? "maxDMAzPct" : "maxDMElPct";
+    return azimuth ? "maxSMAzPct" : "maxSMElPct";
+}
+
 const char* MotorSensorController::maxSpeedName(bool dualMotor, bool azimuth) {
     if (dualMotor) return azimuth ? "Dual motor AZ" : "Dual motor EL";
     return azimuth ? "Single motor AZ" : "Single motor EL";
@@ -3872,13 +3899,17 @@ int MotorSensorController::maxSpeedCeiling(bool azimuth) const {
     return constrain(minSpeed, 0, 255);
 }
 
-int MotorSensorController::convertPercentageToSpeed(float percentage, int minSpeed) {
-    return (int)((1 - (percentage / 100.0)) * minSpeed);
+// PWM is inverted (0 = full speed), the ceiling (the axis' MIN speed) is the slowest:
+// percent 100 -> PWM 0, percent 0 -> PWM ceiling. Rounded both ways, so a percent
+// reads back as set wherever one PWM step covers it.
+int MotorSensorController::maxSpeedPercentToPwm(float percent, int ceiling) {
+    long pwm = lroundf((1.0f - percent / 100.0f) * (float)ceiling);
+    return constrain((int)pwm, 0, ceiling);
 }
 
-int MotorSensorController::convertSpeedToPercentage(float speed, int minSpeed) {
-    if (minSpeed == 0) return 0;
-    return (int)(100 * (1 - (speed / minSpeed)));
+float MotorSensorController::maxSpeedPwmToPercent(int pwm, int ceiling) {
+    if (ceiling <= 0) return 100.0f;  // PWM 0 = full speed
+    return (float)lroundf(100.0f * (1.0f - (float)pwm / (float)ceiling));
 }
 
 void MotorSensorController::playOdeToJoy() {
