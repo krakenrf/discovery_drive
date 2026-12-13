@@ -1004,7 +1004,7 @@ bool WeatherPoller::extractCurrentWeather(JsonDocument& doc) {
         xSemaphoreGive(_weatherDataMutex);
         
         _logger.debug("Current wind: " + String(_weatherData.currentWindSpeed, 1) + " km/h, " +
-                     "Direction: " + String(_weatherData.currentWindDirection, 0) + "°, " +
+                     "Direction: " + String(lroundf(_weatherData.currentWindDirection)) + "°, " +
                      "Gusts: " + String(_weatherData.currentWindGust, 1) + " km/h");
         return true;
     }
