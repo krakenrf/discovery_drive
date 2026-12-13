@@ -1,0 +1,7 @@
+# The web page files are copied byte for byte to the 128 KB LittleFS partition.
+# Keep them LF on every checkout (core.autocrlf=true would write CRLF, one extra
+# byte per line), and never convert the logo.
+data/*.html text eol=lf
+data/*.js   text eol=lf
+data/*.css  text eol=lf
+data/*.png  binary
