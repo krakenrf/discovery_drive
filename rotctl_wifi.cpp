@@ -333,8 +333,12 @@ void RotctlWifi::handlePositionCommand(const String& request) {
     bool azOk = _motorSensorCtrl.setSetPointAz(az);
     bool elOk = _motorSensorCtrl.setSetPointEl(el);
     
-    _logger.debug("Parsed Azimuth: " + String(_motorSensorCtrl.getSetPointAz(), 2) +
-                  ", Elevation: " + String(_motorSensorCtrl.getSetPointEl(), 2));
+    // What was asked (cleaned; in flip mode EL is the internal angle passed on) and
+    // the outcome - not the setpoints afterwards, which for a refused command are
+    // e.g. the stow position
+    _logger.debug("Position command Az " + String(az, 2) + ", El " + String(el, 2) +
+                  (_motorSensorCtrl.isFlipModeEnabled() ? " (internal, flip mode)" : "") +
+                  ((azOk && elOk) ? " - accepted" : " - refused"));
     
     _rotator_client.print((azOk && elOk) ? "RPRT 0\n" : "RPRT -1\n");
 }

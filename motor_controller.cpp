@@ -659,12 +659,25 @@ void MotorSensorController::runSafetyLoop() {
         float powerValue = ina219Manager.getPower();
         float loadVoltageValue = ina219Manager.getLoadVoltage();
         
-        static unsigned long lastStowPowerLog = 0;
-        if (millis() - lastStowPowerLog > 2000) { // Log every 2 seconds during stow
-            _logger.info("EMERGENCY STOW - Power: " + String(powerValue, 1) + "W, Voltage: " + 
-                        String(loadVoltageValue, 1) + "V (stow power ceiling " +
-                        String(STOW_POWER_LIMIT_FACTOR, 0) + "x normal limit)");
-            lastStowPowerLog = millis();
+        // Power line: every STOW_POWER_LOG_DRIVEN_MS while a motor is driven, else
+        // every STOW_POWER_LOG_IDLE_MS (a stowed dish can sit for hours), and at once
+        // for a new stow or when the stow status changes (MOVING / STOWED / FAILED ... /
+        // BLOCKED ...). _driveDirAz/El are set by the control task whenever it drives
+        // an axis and 0 whenever it stops one.
+        const char* stowStatus = getWindStowStatus();
+        uint32_t stowGeneration = _windStowGeneration.load();
+        bool stowDriven = _driveDirAz.load() != 0 || _driveDirEl.load() != 0;
+        unsigned long stowLogInterval = stowDriven ? STOW_POWER_LOG_DRIVEN_MS : STOW_POWER_LOG_IDLE_MS;
+        unsigned long stowLogNow = millis();
+        if (stowGeneration != _stowPowerLogGeneration || strcmp(stowStatus, _stowPowerLogStatus) != 0 ||
+            stowLogNow - _stowPowerLogMs >= stowLogInterval) {
+            // lroundf: String(float, 0) pads to 2 characters (" 2")
+            _logger.info("EMERGENCY STOW (" + String(stowStatus) + ") - Power: " + String(powerValue, 1) +
+                         "W, Voltage: " + String(loadVoltageValue, 1) + "V (stow power ceiling " +
+                         String(lroundf(STOW_POWER_LIMIT_FACTOR)) + "x normal limit)");
+            _stowPowerLogMs = stowLogNow;
+            _stowPowerLogGeneration = stowGeneration;
+            safeCopy(_stowPowerLogStatus, stowStatus, sizeof(_stowPowerLogStatus));
         }
 
         // An over-power backoff interrupted by the stow ends here, with the
@@ -793,7 +806,7 @@ bool MotorSensorController::prepareAxisBackoff(bool az, int8_t& dir, float& curr
         float minEl = _extendedElEnabled ? -90.0f : 0.0f;
         target = constrain(el - dir * OVER_POWER_BACKOFF_DEG, minEl, 90.0f);
         if (fabsf(target - el) < OVER_POWER_BACKOFF_MIN_EL_TRAVEL_DEG) {
-            why = "less than " + String(OVER_POWER_BACKOFF_MIN_EL_TRAVEL_DEG, 0) + "° of travel left before the EL limit";
+            why = "less than " + String(lroundf(OVER_POWER_BACKOFF_MIN_EL_TRAVEL_DEG)) + "° of travel left before the EL limit";
             return false;
         }
         error = computeElError(target, current);
@@ -856,7 +869,7 @@ void MotorSensorController::serviceOverPowerBackoff(float powerValue, bool power
         // b. No progress (same rule as the wind stow)
         if (axisProgressStalled(_backoffProgress[i], az ? azDriven : elDriven, angle, az ? getErrorAz() : getErrorEl())) {
             endOverPowerBackoff("OVER POWER: Backoff aborted - " + name + " moved less than " +
-                                String(STOW_PROGRESS_MIN_DEG, 0) + "° in " + String(STOW_PROGRESS_TIMEOUT_MS / 1000) + " s");
+                                String(lroundf(STOW_PROGRESS_MIN_DEG)) + "° in " + String(STOW_PROGRESS_TIMEOUT_MS / 1000) + " s");
             return;
         }
 
@@ -967,6 +980,8 @@ bool MotorSensorController::setWindStowActive(bool active, const char* reason, f
             _windStowFailedAz = false;
             _windStowFailedEl = false;
             _windStowGeneration.fetch_add(1);
+            // The first refused position command of this stow is logged at once
+            _windStowRefuseLogMs.store(0);
         }
 
         _windStowActive = active;
@@ -983,8 +998,8 @@ bool MotorSensorController::setWindStowActive(bool active, const char* reason, f
                            " - wind direction unknown, AZ holds its current position, EL stowing");
             }
             _logger.warn("POWER SAFETY OVERRIDES ENABLED - power limits raised to a stow ceiling of " +
-                         String(STOW_POWER_LIMIT_FACTOR, 0) + "x normal, with stall detection (axis stopped if it moves less than " +
-                         String(STOW_PROGRESS_MIN_DEG, 0) + "° in " + String(STOW_PROGRESS_TIMEOUT_MS / 1000) + " s)");
+                         String(lroundf(STOW_POWER_LIMIT_FACTOR)) + "x normal, with stall detection (axis stopped if it moves less than " +
+                         String(lroundf(STOW_PROGRESS_MIN_DEG)) + "° in " + String(STOW_PROGRESS_TIMEOUT_MS / 1000) + " s)");
             _logger.warn("Using emergency motor gains - AZ P=" + String(EMERGENCY_STOW_P_AZ) + 
                        ", EL P=" + String(EMERGENCY_STOW_P_EL));
 
@@ -1193,7 +1208,7 @@ void MotorSensorController::checkStowAxisProgress(int idx, bool driven, float an
     }
     if (axisProgressStalled(_stowProgress[idx], driven, angle, error)) {
         failed = true;
-        _logger.error("WIND STOW FAILED: " + String(name) + " moved less than " + String(STOW_PROGRESS_MIN_DEG, 0) +
+        _logger.error("WIND STOW FAILED: " + String(name) + " moved less than " + String(lroundf(STOW_PROGRESS_MIN_DEG)) +
                       "° in " + String(STOW_PROGRESS_TIMEOUT_MS / 1000) + " s - axis stopped (possible jam)");
     }
 }
@@ -1654,15 +1669,24 @@ bool MotorSensorController::setSetPointAz(float value) {
         return false;
     }
 
-    // Block external setpoint changes during over-power backoff
+    // Block external setpoint changes during over-power backoff. A tracker sends
+    // a command about once a second and each one calls both setters: one shared
+    // line for both axes, at most every HARD_STOP_REFUSE_LOG_MS
     if (_overPowerBackoff) {
-        _logger.warn("Azimuth setpoint change blocked - over-power backoff in progress");
+        if (shouldLogRefusal(_backoffRefuseLogMs, HARD_STOP_REFUSE_LOG_MS)) {
+            _logger.warn("Position command refused - over-power backoff in progress");
+        }
         return false;
     }
 
-    // Block external setpoint changes during wind stow (except during calibration)
+    // Block external setpoint changes during wind stow (except during calibration).
+    // A stow can last hours: one shared line for both axes, at most every
+    // WIND_STOW_REFUSE_LOG_MS (the first refusal of each stow at once)
     if (_windStowActive && !calMode) {
-        _logger.warn("Azimuth setpoint change blocked - wind stow active");
+        if (shouldLogRefusal(_windStowRefuseLogMs, WIND_STOW_REFUSE_LOG_MS)) {
+            _logger.warn("Position command refused - wind stow active (further refusals are logged at most every " +
+                         String(WIND_STOW_REFUSE_LOG_MS / 1000) + " s)");
+        }
         return false;
     }
 
@@ -1702,15 +1726,24 @@ bool MotorSensorController::setSetPointEl(float value) {
         return false;
     }
 
-    // Block external setpoint changes during over-power backoff
+    // Block external setpoint changes during over-power backoff. A tracker sends
+    // a command about once a second and each one calls both setters: one shared
+    // line for both axes, at most every HARD_STOP_REFUSE_LOG_MS
     if (_overPowerBackoff) {
-        _logger.warn("Elevation setpoint change blocked - over-power backoff in progress");
+        if (shouldLogRefusal(_backoffRefuseLogMs, HARD_STOP_REFUSE_LOG_MS)) {
+            _logger.warn("Position command refused - over-power backoff in progress");
+        }
         return false;
     }
 
-    // Block external setpoint changes during wind stow (except during calibration)
+    // Block external setpoint changes during wind stow (except during calibration).
+    // A stow can last hours: one shared line for both axes, at most every
+    // WIND_STOW_REFUSE_LOG_MS (the first refusal of each stow at once)
     if (_windStowActive && !calMode) {
-        _logger.warn("Elevation setpoint change blocked - wind stow active");
+        if (shouldLogRefusal(_windStowRefuseLogMs, WIND_STOW_REFUSE_LOG_MS)) {
+            _logger.warn("Position command refused - wind stow active (further refusals are logged at most every " +
+                         String(WIND_STOW_REFUSE_LOG_MS / 1000) + " s)");
+        }
         return false;
     }
 
@@ -3785,12 +3818,20 @@ void MotorSensorController::setHardStop(bool on, const char* source) {
     _logger.info("HARD STOP released (" + String(source) + ")");
 }
 
+// Rate limit for a repeated "command refused" log line: true when this caller logs.
+// lastMs is the time of the last logged line (0 = none yet, so the next one is logged
+// at once). Any task: of two callers that pass the interval check at the same time,
+// only the one whose compare_exchange succeeds logs.
+bool MotorSensorController::shouldLogRefusal(std::atomic<unsigned long>& lastMs, unsigned long intervalMs) {
+    unsigned long now = millis();
+    unsigned long last = lastMs.load();
+    if (last != 0 && now - last < intervalMs) return false;
+    return lastMs.compare_exchange_strong(last, now == 0 ? 1 : now);
+}
+
 void MotorSensorController::noteHardStopRefusal(const char* what) {
     // Trackers send several commands per second: log at most once per interval
-    unsigned long now = millis();
-    unsigned long last = _hardStopRefuseLogMs.load();
-    if (last != 0 && now - last < HARD_STOP_REFUSE_LOG_MS) return;
-    if (!_hardStopRefuseLogMs.compare_exchange_strong(last, now == 0 ? 1 : now)) return;
+    if (!shouldLogRefusal(_hardStopRefuseLogMs, HARD_STOP_REFUSE_LOG_MS)) return;
     _logger.info("HARD STOP - " + String(what) + " refused (further refusals are logged at most every " +
                  String(HARD_STOP_REFUSE_LOG_MS / 1000) + " s)");
 }

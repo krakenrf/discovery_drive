@@ -605,6 +605,13 @@ private:
     static constexpr unsigned long STOW_PROGRESS_TIMEOUT_MS = 5000;    // ... within this long while driven
     static constexpr float STOW_PROGRESS_MIN_ERROR_DEG = 3.0f;         // watchdog off on the final approach
     static constexpr float STOW_POWER_LIMIT_FACTOR = 2.0f;
+    // "EMERGENCY STOW (status) - Power ..." line: interval while a motor is driven,
+    // and otherwise (also at once on a new stow or a status change)
+    static constexpr unsigned long STOW_POWER_LOG_DRIVEN_MS = 2000;
+    static constexpr unsigned long STOW_POWER_LOG_IDLE_MS = 60000;
+    unsigned long _stowPowerLogMs = 0;               // safety task only
+    uint32_t _stowPowerLogGeneration = 0;            // safety task only: stow of the last line
+    char _stowPowerLogStatus[24] = "";               // safety task only: status in the last line
     std::atomic<bool> _windStowFailedAz{false};      // set by safety task, cleared by control task on stow (de)activation
     std::atomic<bool> _windStowFailedEl{false};
     std::atomic<uint32_t> _windStowGeneration{0};    // bumped by control task on each stow activation
@@ -751,10 +758,15 @@ private:
     // STOP / HARD STOP
     static constexpr uint8_t HALT_AZ = 0x01;                          // _haltRequest bits
     static constexpr uint8_t HALT_EL = 0x02;
-    static constexpr unsigned long HARD_STOP_REFUSE_LOG_MS = 10000;   // refused-command log interval
+    static constexpr unsigned long HARD_STOP_REFUSE_LOG_MS = 10000;   // refused-command log interval (hard stop, over-power backoff)
+    static constexpr unsigned long WIND_STOW_REFUSE_LOG_MS = 60000;   // refused-command log interval during a wind stow
     static constexpr unsigned long STOW_HARD_STOP_LOG_MS = 60000;     // "stow blocked by hard stop" reminder
     std::atomic<uint8_t> _haltRequest{0};               // set by haltMotion()/setHardStop() (any task) and the over-power backoff (safety task), consumed by the control task
     std::atomic<unsigned long> _hardStopRefuseLogMs{0}; // 0 = nothing logged yet
+    std::atomic<unsigned long> _backoffRefuseLogMs{0};  // same, position commands refused during an over-power backoff
+    std::atomic<unsigned long> _windStowRefuseLogMs{0}; // same, during a wind stow; reset to 0 when a stow starts
+    // Rate limit for a repeated refusal log line: true = this caller logs (any task)
+    static bool shouldLogRefusal(std::atomic<unsigned long>& lastMs, unsigned long intervalMs);
     unsigned long _stowHardStopLogMs = 0;               // safety task only
     bool _stowHardStopLogged = false;                   // safety task only
     void holdPresentPosition(bool az, bool el);         // any task: setpoints -> present position + manual-command side effects
