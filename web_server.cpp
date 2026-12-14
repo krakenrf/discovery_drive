@@ -29,7 +29,7 @@ static inline float r1(float v) { return roundf(v * 10.0f) / 10.0f; }
 static inline float r3(float v) { return roundf(v * 1000.0f) / 1000.0f; }
 
 // A request argument as an unsigned 32-bit number: digits only, 1..10 characters,
-// at most 4294967295 (the web log position and boot id in /status)
+// at most 4294967295 (the web log position and boot id in /status, /setWindStowOffset)
 static bool parseUint32Digits(const String& text, uint32_t& value) {
     if (text.length() < 1 || text.length() > 10) return false;
     uint64_t v = 0;
@@ -1027,6 +1027,19 @@ void WebServerManager::setupConfigurationRoutes() {
         }
     });
 
+    // Wind stow direction offset: whole degrees 0..359 from the wind direction
+    server->on("/setWindStowOffset", HTTP_POST, [this]() {
+        String text = server->arg("windStowOffset");
+        text.trim();
+        uint32_t degrees = 0;
+        if (!parseUint32Digits(text, degrees) || degrees > 359) {
+            server->send(400, "text/plain", "Wind stow direction must be a whole number of degrees from 0 to 359");
+            return;
+        }
+        weatherPoller.setWindStowOffset((int)degrees);
+        server->send(204);
+    });
+
     server->on("/setAngleOffsets", HTTP_POST, [this]() {
         bool updated = false;
         
@@ -1394,6 +1407,7 @@ void WebServerManager::setupAPIRoutes() {
         // Wind safety configuration
         doc["windSafetyEnabled"] = weatherPoller.isWindSafetyEnabled() ? "ON" : "OFF";
         doc["windBasedHomeEnabled"] = weatherPoller.isWindBasedHomeEnabled() ? "ON" : "OFF";
+        doc["windStowOffset"] = weatherPoller.getWindStowOffset();
         doc["windSpeedThreshold"] = r1(weatherPoller.getWindSpeedThreshold());
         doc["windGustThreshold"] = r1(weatherPoller.getWindGustThreshold());
 

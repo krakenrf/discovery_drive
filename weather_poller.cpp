@@ -274,6 +274,13 @@ void WeatherPoller::begin() {
     _windSpeedThreshold = _preferences.getFloat("wind_speed_thr", 50.0);
     _windGustThreshold = _preferences.getFloat("wind_gust_thr", 60.0);
     _windBasedHomeEnabled = _preferences.getBool("wind_based_home", false);
+    int stowOffset = _preferences.getInt("wind_stow_off", DEFAULT_WIND_STOW_OFFSET);
+    if (stowOffset < 0 || stowOffset > 359) {
+        _logger.warn("Stored wind stow direction offset " + String(stowOffset) + " deg is outside 0..359 - using " +
+                     String(DEFAULT_WIND_STOW_OFFSET) + " deg");
+        stowOffset = DEFAULT_WIND_STOW_OFFSET;
+    }
+    _windStowOffset = stowOffset;
     
     // Initialize weather data
     clearWeatherData();
@@ -873,15 +880,12 @@ void WeatherPoller::setEmergencyStowState(bool active, const char* reason, bool 
 }
 
 
+// Stow / wind-based home azimuth for a wind direction (WeatherAPI wind_degree: where
+// the wind comes FROM), turned by the wind stow direction offset: 90 = edge-on to
+// the wind (a dish, least wind load), 180 = pointing downwind (a Yagi, boom along
+// the wind), 0 = pointing into the wind. Read each time a direction is calculated.
 float WeatherPoller::calculateOptimalStowDirection(float windDirection) {
-    // Position dish edge-on to wind for minimum wind load
-    // Choose the +90° or -90° option that requires less movement from current position
-    
-    float option1 = normalizeAngle(windDirection + 90.0);
-    float option2 = normalizeAngle(windDirection - 90.0);
-    
-    // For now, default to +90° (can be improved to consider current dish position)
-    return option1;
+    return normalizeAngle(windDirection + (float)_windStowOffset.load());
 }
 
 float WeatherPoller::getWindBasedHomePosition() {
@@ -959,6 +963,18 @@ void WeatherPoller::setWindBasedHomeEnabled(bool enabled) {
 
 bool WeatherPoller::isWindBasedHomeEnabled() {
     return _windBasedHomeEnabled.load();
+}
+
+bool WeatherPoller::setWindStowOffset(int degrees) {
+    if (degrees < 0 || degrees > 359) return false;
+    _windStowOffset = degrees;
+    _preferences.putInt("wind_stow_off", degrees);
+    _logger.info("Wind stow direction offset set to " + String(degrees) + " deg from the wind direction");
+    return true;
+}
+
+int WeatherPoller::getWindStowOffset() {
+    return _windStowOffset.load();
 }
 
 // =============================================================================

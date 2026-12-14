@@ -436,6 +436,11 @@
 <td>Set HOME position based on current wind direction</td>
 </tr>
 <tr>
+<td>Wind Stow Direction</td>
+<td><select id="windStowSel" class="table-input" onchange="windStowChange()"><option value="" disabled selected hidden>Loading...</option><option value="90">Dish - edge-on to the wind (90°)</option><option value="180">Yagi - pointing downwind (180°)</option><option value="c">Custom...</option></select><span id="windStowCustom" style="display:none"><input type="number" id="windStowOffset" class="table-input" min="0" max="359" step="1" style="width:5em" oninput="wsoDirty=true">° <button type="button" class="nudge-btn" onclick="setWindStow()">Set</button></span></td>
+<td>Azimuth for wind stow and wind-based home, measured from the direction the wind comes from: 90 = edge-on, 180 = pointing downwind, 0 = pointing into the wind</td>
+</tr>
+<tr>
 <td>Sun/Moon Compass Display</td>
 <td><span id="showSunMoon" class="editable" data-type="toggle" data-on-url="/showSunMoonOn" data-off-url="/showSunMoonOff">Loading...</span></td>
 <td>Show sun and moon positions on the compass</td>

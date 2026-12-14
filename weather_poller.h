@@ -119,6 +119,11 @@ public:
     float getWindGustThreshold();
     void setWindBasedHomeEnabled(bool enabled);
     bool isWindBasedHomeEnabled();
+    // Wind stow direction offset: the stow / wind-based home azimuth is the wind
+    // direction (where the wind comes FROM) + this many degrees, 0..359 (default 90).
+    // false (nothing saved) outside 0..359.
+    bool setWindStowOffset(int degrees);
+    int getWindStowOffset();
     
     WindSafetyData getWindSafetyData();
     bool shouldActivateEmergencyStow();
@@ -155,6 +160,8 @@ private:
     std::atomic<float> _windSpeedThreshold{50.0};    // km/h
     std::atomic<float> _windGustThreshold{60.0};     // km/h
     std::atomic<bool> _windBasedHomeEnabled{false};
+    static constexpr int DEFAULT_WIND_STOW_OFFSET = 90;   // edge-on to the wind
+    std::atomic<int> _windStowOffset{DEFAULT_WIND_STOW_OFFSET};   // degrees, 0..359 (NVS "wind_stow_off")
     
     // Timing constants
     static constexpr unsigned long POLL_INTERVAL_MS = 300000;       // 5 minutes

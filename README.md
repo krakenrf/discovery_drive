@@ -90,6 +90,19 @@ page with Ctrl+F5.
 The rotator refuses a file that is a saved web page or that does not fit. A 
 refused file leaves the copy on the rotator unchanged.
 
+## Wind stow direction
+
+With Emergency Wind Stow on, the rotator moves to elevation 0 and turns to an
+azimuth worked out from the wind direction (the direction the wind comes from,
+as WeatherAPI.com reports it) when the wind is over the thresholds. Wind-Based
+Home Position uses the same azimuth for HOME, auto-home and wind tracking.
+"Wind Stow Direction" in the Wind Safety Configuration table sets how far that
+azimuth is turned from the wind direction: 90 (the default, "Dish") puts a dish
+edge-on to the wind, 180 ("Yagi") points the antenna downwind with the boom
+along the wind, and 0 points it into the wind. Any whole number from 0 to 359
+can be set under "Custom...". `STATUS` on the serial port shows it as "Wind
+Stow Offset".
+
 ## EMC test mode
 
 The EMC test mode is only present in a special EMC test build. The standard

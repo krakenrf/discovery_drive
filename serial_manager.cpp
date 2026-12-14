@@ -598,6 +598,7 @@ void SerialManager::printStatusInfo() {
         long windAgeS = _weatherPoller->getWindDataAgeS();
         Serial.println("Wind Data Age: " + (windAgeS < 0 ? String("never") : String(windAgeS) + " s") +
                        " (" + String(_weatherPoller->getWindDataStateString()) + ")");
+        Serial.println("Wind Stow Offset: " + String(_weatherPoller->getWindStowOffset()) + " deg");
     }
     Serial.println("AZ Motor Latched: " + String(_motorSensorCtrl._isAzMotorLatched ? "TRUE" : "FALSE"));
     Serial.println("EL Motor Latched: " + String(_motorSensorCtrl._isElMotorLatched ? "TRUE" : "FALSE"));
