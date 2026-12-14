@@ -642,6 +642,18 @@ void SerialManager::printStatusInfo() {
     Serial.println("Rotctl Port: " + String(ports.rotctl));
     Serial.println("Stop Port: " + String(ports.stop));
     Serial.println(String("Rotctl over WiFi: ") + (_preferences.getBool("rotctlOn", true) ? "ON" : "OFF"));
+    // Front door counters of the main web server and the STOP lane
+    for (int lane = 0; lane < 2; lane++) {
+        const char* label = lane ? "Stop Lane Front Door: " : "Web Front Door: ";
+        FrontDoorStats st;
+        if (_webServerManager != nullptr && _webServerManager->getFrontDoorStats(lane != 0, st)) {
+            Serial.println(String(label) + "accepted " + String(st.accepted) + ", served " + String(st.served) +
+                           ", timed out " + String(st.timedOut) + ", evicted " + String(st.evicted) +
+                           ", rejected " + String(st.rejected) + ", closed " + String(st.closed));
+        } else {
+            Serial.println(String(label) + "not started");
+        }
+    }
     if (ports.corrected) {
         Serial.println("Stored ports invalid (HTTP " + String(ports.storedHttp) + ", rotctl " +
                        String(ports.storedRotctl) + ") - defaults in use, PORTS_RESET clears them");

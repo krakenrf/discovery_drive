@@ -40,15 +40,106 @@
 #include "weather_poller.h"
 #include "restart_request.h"
 
+// What the front door decided about one waiting connection (see FrontDoorWebServer)
+enum class FrontDoorVerdict : uint8_t {
+    Wait,       // nothing yet, or an incomplete request that may still grow
+    Ready,      // hand it to the core parser
+    Closed,     // the peer closed or reset it before sending a request
+    NotHttp,    // the first bytes are not an HTTP method and a space
+    TimedOut    // not ready within FrontDoorWebServer::READY_TIMEOUT_MS of being accepted
+};
+
+// Counters of one front door (read by the serial task: copied from atomics)
+struct FrontDoorStats {
+    uint32_t accepted = 0;    // connections taken from the listening socket
+    uint32_t served = 0;      // handed to the core WebServer
+    uint32_t timedOut = 0;    // dropped: not ready in time
+    uint32_t evicted = 0;     // dropped to make room for a newer connection
+    uint32_t rejected = 0;    // dropped: not an HTTP request
+    uint32_t closed = 0;      // closed or reset by the peer while waiting
+};
+
+// The core WebServer serves one connection at a time: handleClient() accepts one and
+// holds it up to HTTP_MAX_DATA_WAIT (5 s) waiting for its first byte, and a client
+// that sends part of a header and stalls keeps the parser busy for ~20 s. Idle
+// browser preconnects cause the 5 s case in normal use. The front door accepts up
+// to SLOTS connections itself and hands one to the core only once its request has
+// arrived (one per handleClient() call, oldest first, as the core serves one request
+// per call). Waiting connections are looked at with a non-consuming peek
+// (MSG_PEEK) and FIONREAD only: no data is read and no buffer is allocated, so the
+// core parser later reads the whole request, upload bodies included, from the same
+// socket as before. When all slots are taken (and none can be evicted), new
+// connections stay in the lwIP backlog. Not covered: once handed over, an upload or a
+// client that does not read a large reply still holds the server (hence the STOP
+// lane). The slots and the peek buffer are used only by the task that calls
+// handleClient() (and close(), from that task); the counters are atomics.
+// lwIP returns only the first queued segment to a peek, while FIONREAD counts all
+// queued bytes; a request split over segments is therefore recognised by its byte
+// count settling (SPLIT_SETTLE_MS), not by its contents.
+class FrontDoorWebServer : public WebServer {
+public:
+    static constexpr int SLOTS = 4;                             // waiting connections per server
+    static constexpr size_t PEEK_BUF_SIZE = 1460;               // >= one segment (lwIP MSS 1436)
+    static constexpr int READY_TOTAL_BYTES = 2048;              // this much queued: let the core parse it
+    static constexpr int SMALL_BODY_MAX = 1024;                 // Content-Length waited for ...
+    static constexpr int SMALL_REQUEST_MAX = 2048;              // ... if header + body is at most this
+    static constexpr unsigned long SPLIT_SETTLE_MS = 250;       // more segments queued, count unchanged this long
+    static constexpr unsigned long READY_TIMEOUT_MS = 10000;    // from accept: not ready by then -> dropped
+    static constexpr unsigned long EVICT_MIN_AGE_MS = 1000;     // a waiting slot may be evicted after this
+    static constexpr int MAX_ACCEPTS_PER_CALL = 8;              // bound on the accept loop per handleClient()
+
+    explicit FrontDoorWebServer(int port) : WebServer(port) {}
+
+    void handleClient() override;
+    void close() override;                                      // also drops every waiting connection
+    FrontDoorStats stats() const;
+
+    // The decision for one waiting connection, from one peek. n: the peek's result
+    // (bytes in buf, 0 = peer closed, < 0 = error); wouldBlock: n < 0 because no data
+    // is there yet; total: bytes queued (FIONREAD, -1 if unknown); bufSize: the peek
+    // buffer's size; ageMs: since accept; stableMs: since total last changed.
+    // No side effects (a host model of it is tested).
+    static FrontDoorVerdict decide(const uint8_t* buf, int n, bool wouldBlock, int total,
+                                   size_t bufSize, unsigned long ageMs, unsigned long stableMs);
+
+private:
+    struct Slot {
+        NetworkClient client;          // empty (no reference) while the slot is free
+        bool used = false;
+        bool ready = false;
+        uint32_t seq = 0;              // accept order: hand-over and eviction take the lowest
+        unsigned long acceptedMs = 0;
+        unsigned long changedMs = 0;   // when lastTotal last changed
+        int lastTotal = -1;
+    };
+    Slot _slots[SLOTS];
+    uint8_t _peekBuf[PEEK_BUF_SIZE];
+    uint32_t _nextSeq = 0;
+
+    std::atomic<uint32_t> _accepted{0};
+    std::atomic<uint32_t> _served{0};
+    std::atomic<uint32_t> _timedOut{0};
+    std::atomic<uint32_t> _evicted{0};
+    std::atomic<uint32_t> _rejected{0};
+    std::atomic<uint32_t> _closed{0};
+
+    void serviceSlot(int i, unsigned long now);
+    int freeSlotIndex() const;
+    // Oldest used slot with ready == wantReady that has waited at least minAgeMs; -1 if none
+    int oldestSlot(bool wantReady, unsigned long now, unsigned long minAgeMs) const;
+    void dropSlot(int i);       // closes the connection (stop()) and frees the slot
+    void releaseSlot(int i);    // frees the slot without closing (handed over)
+};
+
 // The core WebServer plus hasUpload() and the restart handling.
 // hasUpload(): core 3.3.5 calls a route's upload callback (/fileupdate, /firmware)
 // for any POST to it that is not multipart/form-data, through its raw-body path
 // (RAW_START/WRITE/END), and then there is no upload object: upload() would
 // dereference a null pointer and crash the firmware. The upload callbacks return at
 // once when hasUpload() is false.
-class UploadAwareWebServer : public WebServer {
+class UploadAwareWebServer : public FrontDoorWebServer {
 public:
-    using WebServer::WebServer;
+    using FrontDoorWebServer::FrontDoorWebServer;
     bool hasUpload() const { return (bool)_currentUpload; }
 
     // A restart asked for by another task (RestartRequest: serial WIFI_RESET /
@@ -56,11 +147,12 @@ public:
     // The sketch calls server->handleClient() through this class, so this runs.
     void handleClient() override {
         if (RestartRequest::pending()) closeAndRestart();
-        WebServer::handleClient();
+        FrontDoorWebServer::handleClient();
     }
 
-    // Close the current connection and the listening socket, wait 1 s, restart
-    // (see WebServerManager::restartAfterResponse() for why). Does not return.
+    // Close the current connection, the waiting ones (front door) and the listening
+    // socket, wait 1 s, restart (see WebServerManager::restartAfterResponse() for
+    // why). Does not return.
     void closeAndRestart() {
         NetworkClient& current = client();
         current.clear();
@@ -91,6 +183,10 @@ public:
     // (nothing changed); safe from any task (serial RESET_WEB_PW uses them)
     bool setLoginUser(const char* loginUser);
     bool setLoginPassword(const char* loginPassword);
+
+    // Front door counters of the main server (lane = false) or the STOP lane (true);
+    // false before that server exists. Safe from any task (serial STATUS).
+    bool getFrontDoorStats(bool lane, FrontDoorStats& out) const;
 
     // Public members
     UploadAwareWebServer* server = nullptr;
@@ -124,20 +220,26 @@ private:
     bool _fileUploadSuccess = false;
     char _fileUploadError[192] = "";
 
+    // The two servers for getFrontDoorStats() (another task): set once each server
+    // object exists; `server` and `_stopLane` are plain pointers of the web tasks
+    std::atomic<FrontDoorWebServer*> _mainDoor{nullptr};
+    std::atomic<FrontDoorWebServer*> _laneDoor{nullptr};
+
     // Thread synchronization
     SemaphoreHandle_t _fileMutex = NULL;
     SemaphoreHandle_t _loginUserMutex = NULL;
 
     // STOP lane: a second, plain web server on its own port (NetPorts::stop) and
     // task, serving only POST /stopMotors and /hardStopOn, so the page's STOP does
-    // not wait behind the main server (one connection at a time: an idle browser
-    // connection, an upload, a slow client). Each request needs the per-boot token
+    // not wait behind the main server (one request at a time: the front door keeps
+    // idle and incomplete connections out of its way, but an upload or a client that
+    // reads a large reply slowly still holds it). Each request needs the per-boot token
     // in the form field "t"; the page reads port and token from /status (behind
     // the login gate). Port and token are set in begin() before either server
     // starts and never change.
     static constexpr size_t STOP_TOKEN_LEN = 16;                  // hex characters
     static constexpr unsigned long STOP_LANE_WARN_MS = 10000;     // bad-token WARN interval
-    WebServer* _stopLane = nullptr;
+    FrontDoorWebServer* _stopLane = nullptr;
     int _stopPort = 0;
     char _stopToken[STOP_TOKEN_LEN + 1] = "";
     unsigned long _stopLaneWarnMs = 0;                            // lane task only (0 = none yet)

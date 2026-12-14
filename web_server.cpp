@@ -22,6 +22,7 @@
 #include "storage_status.h"
 #include <errno.h>
 #include <esp_random.h>
+#include <lwip/sockets.h>   // lwip_recv / lwip_ioctl for the front door's peek
 
 // Rounding helpers — control JSON precision without String heap allocations
 static inline float r2(float v) { return roundf(v * 100.0f) / 100.0f; }
@@ -40,6 +41,216 @@ static bool parseUint32Digits(const String& text, uint32_t& value) {
     }
     if (v > 0xFFFFFFFFull) return false;
     value = (uint32_t)v;
+    return true;
+}
+
+// =============================================================================
+// FRONT DOOR (see FrontDoorWebServer in web_server.h)
+// =============================================================================
+
+static inline bool fdUpper(uint8_t c) { return c >= 'A' && c <= 'Z'; }
+static inline uint8_t fdLower(uint8_t c) { return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c; }
+
+// True if buf[pos..end) starts with text (lower case), ASCII case ignored
+static bool fdStartsWithNoCase(const uint8_t* buf, int pos, int end, const char* text) {
+    for (int k = 0; text[k] != '\0'; k++) {
+        if (pos + k >= end || fdLower(buf[pos + k]) != (uint8_t)text[k]) return false;
+    }
+    return true;
+}
+
+FrontDoorVerdict FrontDoorWebServer::decide(const uint8_t* buf, int n, bool wouldBlock, int total,
+                                            size_t bufSize, unsigned long ageMs, unsigned long stableMs) {
+    // "Not yet" turns into a timeout once the connection has waited too long
+    const FrontDoorVerdict waitOrTimeout =
+        (ageMs >= READY_TIMEOUT_MS) ? FrontDoorVerdict::TimedOut : FrontDoorVerdict::Wait;
+
+    if (n == 0) return FrontDoorVerdict::Closed;                                  // FIN, nothing sent
+    if (n < 0) return wouldBlock ? waitOrTimeout : FrontDoorVerdict::Closed;      // no data yet / reset, error
+    if (total < n) total = n;                                                     // FIONREAD failed: what was seen
+
+    // Request line: 1..7 upper-case letters, then a space (fewer bytes that can
+    // still become one: not decided yet)
+    int i = 0;
+    while (i < n && i < 7 && fdUpper(buf[i])) i++;
+    if (i < n && (i == 0 || buf[i] != ' ')) return FrontDoorVerdict::NotHttp;
+
+    // End of the header within the peeked bytes
+    int headerLen = -1;
+    for (int k = 3; k < n; k++) {
+        if (buf[k - 3] == '\r' && buf[k - 2] == '\n' && buf[k - 1] == '\r' && buf[k] == '\n') {
+            headerLen = k + 1;
+            break;
+        }
+    }
+
+    if (headerLen > 0) {
+        // A small body (form fields, the lane's token) that may come in a later
+        // segment is waited for, so the core parser finds it queued. Anything else
+        // (no body, a large or multipart one, an unusable Content-Length) goes at once.
+        long contentLength = -1;    // -1: none; -2: unusable (malformed, repeated, > 9 digits)
+        bool multipart = false;
+        for (int p = 0; p + 4 < headerLen; p++) {     // each CRLF before the empty line starts a header line
+            if (buf[p] != '\r' || buf[p + 1] != '\n') continue;
+            int s = p + 2;
+            if (fdStartsWithNoCase(buf, s, headerLen, "content-length:")) {
+                int v = s + 15;
+                while (v < headerLen && (buf[v] == ' ' || buf[v] == '\t')) v++;
+                long value = 0;
+                int digits = 0;
+                while (v < headerLen && buf[v] >= '0' && buf[v] <= '9') {
+                    if (digits < 9) value = value * 10 + (buf[v] - '0');
+                    digits++;
+                    v++;
+                }
+                while (v < headerLen && (buf[v] == ' ' || buf[v] == '\t')) v++;
+                bool ok = (digits >= 1 && digits <= 9 && v < headerLen && buf[v] == '\r');
+                contentLength = (ok && contentLength == -1) ? value : -2;
+            } else if (fdStartsWithNoCase(buf, s, headerLen, "content-type:")) {
+                int v = s + 13;
+                while (v < headerLen && (buf[v] == ' ' || buf[v] == '\t')) v++;
+                if (fdStartsWithNoCase(buf, v, headerLen, "multipart/form-data")) multipart = true;
+            }
+        }
+        if (!multipart && contentLength >= 1 && contentLength <= SMALL_BODY_MAX &&
+            headerLen + contentLength <= SMALL_REQUEST_MAX) {
+            return (total >= headerLen + contentLength) ? FrontDoorVerdict::Ready : waitOrTimeout;
+        }
+        return FrontDoorVerdict::Ready;
+    }
+
+    // No end of header in the peeked bytes
+    if ((size_t)n >= bufSize || total >= READY_TOTAL_BYTES) return FrontDoorVerdict::Ready;  // large: the core parses it, as before
+    if (total > n && stableMs >= SPLIT_SETTLE_MS) return FrontDoorVerdict::Ready;           // split over segments, no more coming
+    return waitOrTimeout;
+}
+
+// Called every 20 ms by the task that owns this server
+void FrontDoorWebServer::handleClient() {
+    unsigned long now = millis();
+
+    // 1. The waiting connections
+    for (int i = 0; i < SLOTS; i++) {
+        if (_slots[i].used && !_slots[i].ready) serviceSlot(i, now);
+    }
+
+    // 2. New connections, while a slot is free, or one can be evicted for a connection
+    //    that is really there (hasClient() takes it from the backlog and accept()
+    //    returns it). Otherwise they stay in the lwIP backlog.
+    for (int k = 0; k < MAX_ACCEPTS_PER_CALL; k++) {
+        int i = freeSlotIndex();
+        if (i < 0) {
+            int victim = oldestSlot(false, now, EVICT_MIN_AGE_MS);
+            if (victim < 0 || !_server.hasClient()) break;
+            dropSlot(victim);
+            _evicted++;
+            i = victim;
+        }
+        NetworkClient incoming = _server.accept();
+        if (incoming.fd() < 0) break;       // nothing waiting
+        Slot& s = _slots[i];
+        s.client = incoming;
+        s.used = true;
+        s.ready = false;
+        s.seq = _nextSeq++;
+        s.acceptedMs = now;
+        s.changedMs = now;
+        s.lastTotal = -1;
+        _accepted++;
+        serviceSlot(i, now);                // a request that came with the connection: ready now
+    }
+
+    // 3. The oldest ready connection goes to the core, which parses and answers it in
+    //    this same call (HC_WAIT_READ with data available). While the core is still on
+    //    a connection, it just carries on with that one.
+    if (_currentStatus == HC_NONE) {
+        int r = oldestSlot(true, now, 0);
+        if (r < 0) return;                  // (the core would accept() by itself)
+        _currentClient = _slots[r].client;
+        releaseSlot(r);
+        _currentStatus = HC_WAIT_READ;
+        _statusChange = millis();
+        _served++;
+    }
+    WebServer::handleClient();
+}
+
+// One peek and FIONREAD: nothing is read from the socket and nothing is allocated
+void FrontDoorWebServer::serviceSlot(int i, unsigned long now) {
+    Slot& s = _slots[i];
+    int fd = s.client.fd();
+    int n = -1;
+    bool wouldBlock = false;
+    int total = -1;
+    if (fd >= 0) {
+        n = (int)lwip_recv(fd, _peekBuf, sizeof(_peekBuf), MSG_PEEK | MSG_DONTWAIT);
+        wouldBlock = (n < 0) && (errno == EWOULDBLOCK || errno == EAGAIN);
+        if (n > 0 && lwip_ioctl(fd, FIONREAD, &total) < 0) total = -1;
+    }
+    if (total != s.lastTotal) {
+        s.lastTotal = total;
+        s.changedMs = now;
+    }
+    switch (decide(_peekBuf, n, wouldBlock, total, sizeof(_peekBuf), now - s.acceptedMs, now - s.changedMs)) {
+        case FrontDoorVerdict::Wait:     break;
+        case FrontDoorVerdict::Ready:    s.ready = true; break;
+        case FrontDoorVerdict::Closed:   _closed++;   dropSlot(i); break;
+        case FrontDoorVerdict::NotHttp:  _rejected++; dropSlot(i); break;
+        case FrontDoorVerdict::TimedOut: _timedOut++; dropSlot(i); break;
+    }
+}
+
+int FrontDoorWebServer::freeSlotIndex() const {
+    for (int i = 0; i < SLOTS; i++) {
+        if (!_slots[i].used) return i;
+    }
+    return -1;
+}
+
+int FrontDoorWebServer::oldestSlot(bool wantReady, unsigned long now, unsigned long minAgeMs) const {
+    int best = -1;
+    for (int i = 0; i < SLOTS; i++) {
+        const Slot& s = _slots[i];
+        if (!s.used || s.ready != wantReady || now - s.acceptedMs < minAgeMs) continue;
+        if (best < 0 || (int32_t)(s.seq - _slots[best].seq) < 0) best = i;
+    }
+    return best;
+}
+
+void FrontDoorWebServer::dropSlot(int i) {
+    _slots[i].client.stop();                // closes the socket (a reset if data is unread)
+    releaseSlot(i);
+}
+
+void FrontDoorWebServer::releaseSlot(int i) {
+    _slots[i].client = NetworkClient();     // gives up this slot's reference
+    _slots[i].used = false;
+    _slots[i].ready = false;
+}
+
+// From the owning task only (begin(), closeAndRestart())
+void FrontDoorWebServer::close() {
+    for (int i = 0; i < SLOTS; i++) {
+        if (_slots[i].used) dropSlot(i);
+    }
+    WebServer::close();
+}
+
+FrontDoorStats FrontDoorWebServer::stats() const {
+    FrontDoorStats st;
+    st.accepted = _accepted.load();
+    st.served = _served.load();
+    st.timedOut = _timedOut.load();
+    st.evicted = _evicted.load();
+    st.rejected = _rejected.load();
+    st.closed = _closed.load();
+    return st;
+}
+
+bool WebServerManager::getFrontDoorStats(bool lane, FrontDoorStats& out) const {
+    FrontDoorWebServer* door = lane ? _laneDoor.load() : _mainDoor.load();
+    if (door == nullptr) return false;
+    out = door->stats();
     return true;
 }
 
@@ -69,6 +280,7 @@ void WebServerManager::begin() {
              (unsigned long)esp_random(), (unsigned long)esp_random());
 
     server = new UploadAwareWebServer(httpPort);
+    _mainDoor.store(server);
 
     // Data replies are not stored by the browser: "Cache-Control: no-store" on every
     // GET reply except the page ("/") and its static files, which keep their own
@@ -121,7 +333,8 @@ void WebServerManager::begin() {
 // the page (main port) is another origin; the page sends a form-encoded POST, a
 // CORS "simple request", so there is no preflight.
 void WebServerManager::beginStopLane(int port) {
-    _stopLane = new WebServer(port);
+    _stopLane = new FrontDoorWebServer(port);   // same front door as the main server
+    _laneDoor.store(_stopLane);
     _stopLane->enableCORS(true);
 
     // STOP: never refused (safe mode, hard stop); does not latch
@@ -2290,8 +2503,9 @@ bool WebServerManager::isRequestAuthorized() {
 //  1. Read and drop anything the browser sent beyond the request: closing a socket
 //     with unread data sends a reset, which can make the browser drop the reply.
 //  2. Close the reply's connection: lwIP sends the queued reply, then FIN.
-//  3. Close the listening socket: lwIP resets the connections it has accepted that
-//     the server has not taken yet, and new attempts are refused at once.
+//  3. Close the connections waiting in the front door (FIN, or a reset if a request
+//     is unread) and the listening socket: lwIP resets the connections still in
+//     its backlog, and new attempts are refused at once.
 //  4. Wait as before, so lwIP can deliver the reply, then restart.
 // The steps are UploadAwareWebServer::closeAndRestart(), which also carries out a
 // restart requested by another task (RestartRequest).
