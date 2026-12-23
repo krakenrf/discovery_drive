@@ -25,7 +25,7 @@ action.
 at 19200 baud. Send `WIFI_RESET` to clear the saved WiFi credentials (and any
 persistent `WIFI_OFF_P` setting); the device restarts straight into hotspot
 mode and prints the hotspot name and password. Other useful commands:
-`STATUS` shows the current WiFi mode and IP address, and `RESET_WEB_PW` clears
+`STATUS` shows the current WiFi mode, IP address and MAC address, and `RESET_WEB_PW` clears
 a forgotten web interface login. When a login is set, the whole web interface
 needs it, including STOP and file and firmware uploads; the rotctl port does
 not use it. Rotctl over WiFi can be switched off under "Web Connection Setup"

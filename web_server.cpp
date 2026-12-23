@@ -361,7 +361,7 @@ void WebServerManager::beginStopLane(int port) {
     xTaskCreatePinnedToCore(
         stopLaneTask
         ,  "Web Stop Lane"
-        ,  6144
+        ,  5108  // peak 2584 (STOP through the lane); size rule: see the task creation in discovery_drive.ino
         ,  this
         ,  1   // Priority (same as the main web task)
         ,  NULL
@@ -1452,6 +1452,7 @@ void WebServerManager::setupAPIRoutes() {
         doc["rssi"] = rssi;
         doc["level"] = wifiManager.getSignalStrengthLevel(rssi);
         doc["ip_addr"] = wifiManager.ip_addr;
+        doc["mac_addr"] = wifiManager.getMacAddress();
         doc["rotctl_client_ip"] = rotctlWifi.getRotctlClientIP();
         doc["bssid"] = wifiManager.getCurrentBSSID();
         doc["wifi_channel"] = wifiManager.getCurrentWiFiChannel();

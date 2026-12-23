@@ -33,6 +33,7 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_wifi_types.h"
+#include "esp_mac.h"
 
 // Custom includes
 #include "logger.h"
@@ -54,6 +55,7 @@ public:
     void printCurrentBSSID();
     int getSignalStrengthLevel(int32_t rssi);
     const char* getHostname();
+    const char* getMacAddress() const;  // the rotator's own station MAC (not the access point's: getCurrentBSSID())
     
     // WiFi disable/enable (for S-band interference avoidance)
     void disableWiFi(bool persistent);
@@ -128,6 +130,7 @@ private:
     // Network configuration
     char _hostname[33] = "discoverydrive";
     int _httpPort = 80;
+    char _macAddr[18] = "N/A";      // written once in begin(), before any task reads it
 
     // ESP-IDF network interface
     esp_netif_t* sta_netif = NULL;

@@ -78,6 +78,7 @@ private:
     float validateAndCleanElevation(float el);
     float displayElevation(float internalEl);
     void printStatusInfo();
+    void printTaskStacks();   // STACKS
     void updateSerialActivity();
 
     // Configuration constants

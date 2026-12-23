@@ -43,6 +43,17 @@ void WiFiManager::begin() {
     safeCopy(_hostname, _preferences.getString("hostname", "discoverydrive").c_str(), sizeof(_hostname));
     _httpPort = getNetPorts(_preferences).http;
 
+    // Station MAC from the chip's eFuse: needs no WiFi driver, so it is known with WiFi
+    // disabled and in hotspot mode too
+    uint8_t mac[6];
+    esp_err_t macErr = esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    if (macErr == ESP_OK) {
+        snprintf(_macAddr, sizeof(_macAddr), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    } else {
+        logEspError(_logger, "Reading the MAC address", macErr);
+    }
+
     if (_preferences.getBool("wifiDisabled", false)) {
         wifiDisabled = true;
         _logger.info("WiFi permanently disabled by user preference");
@@ -51,6 +62,20 @@ void WiFiManager::begin() {
 
     connectToWiFi();
 }
+
+// WiFi driver buffers. The core's defaults are 8 static RX, 32 dynamic RX and 8
+// static TX buffers (1.6 KB each) and an RX block-ack window of 16. Fewer static
+// buffers free 12.8 KB of heap for good (4 RX + 4 TX), and fewer dynamic RX buffers
+// halve the worst-case burst of RX buffers allocated on demand. Throughput stays far
+// above what the dashboard and a 1.5 MB firmware upload need. The TX buffer type stays
+// static (the core's setting). The RX block-ack window must not exceed the smaller of
+// 2 x static RX and dynamic RX (Espressif's rule).
+static constexpr int WIFI_BUF_STATIC_RX = 4;
+static constexpr int WIFI_BUF_DYNAMIC_RX = 16;
+static constexpr int WIFI_BUF_STATIC_TX = 4;
+static constexpr int WIFI_BUF_RX_BA_WIN = 8;
+static_assert(WIFI_BUF_RX_BA_WIN <= 2 * WIFI_BUF_STATIC_RX && WIFI_BUF_RX_BA_WIN <= WIFI_BUF_DYNAMIC_RX,
+              "RX block-ack window larger than the RX buffers allow");
 
 void WiFiManager::connectToWiFi() {
     safeCopy(wifi_ssid, _preferences.getString("wifi_ssid", "").c_str(), sizeof(wifi_ssid));
@@ -73,7 +98,10 @@ void WiFiManager::connectToWiFi() {
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     cfg.nvs_enable = true;
     cfg.ampdu_rx_enable = true;
-    cfg.rx_ba_win = 16;
+    cfg.static_rx_buf_num = WIFI_BUF_STATIC_RX;
+    cfg.dynamic_rx_buf_num = WIFI_BUF_DYNAMIC_RX;
+    cfg.static_tx_buf_num = WIFI_BUF_STATIC_TX;
+    cfg.rx_ba_win = WIFI_BUF_RX_BA_WIN;
     
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     
@@ -234,7 +262,7 @@ void WiFiManager::startMonitorTask() {
     BaseType_t ok = xTaskCreatePinnedToCore(
         &WiFiManager::monitorTask
         ,  "WiFi Monitor"
-        ,  6144  // Larger than other 4096 tasks: runs esp_wifi stop/set_mode/set_config/start (may write NVS) plus String logging
+        ,  6132  // peak 888 without the fallback-hotspot path, which runs esp_wifi stop/set_mode/set_config/start (may write NVS) plus String logging (not measured); size rule: see discovery_drive.ino
         ,  this
         ,  1  // Priority
         ,  &_monitorTask
@@ -574,6 +602,10 @@ int WiFiManager::getSignalStrengthLevel(int32_t rssi) {
 
 const char* WiFiManager::getHostname() {
     return _hostname;
+}
+
+const char* WiFiManager::getMacAddress() const {
+    return _macAddr;
 }
 
 // WiFi disable/enable methods

@@ -25,6 +25,7 @@
 #include "net_ports.h"
 #include "storage_status.h"
 #include "restart_request.h"
+#include <esp_heap_caps.h>   // heap_caps_get_allocated_size (STACKS)
 
 // =============================================================================
 // CONSTRUCTOR AND INITIALIZATION
@@ -389,6 +390,13 @@ bool SerialManager::processSystemCommands() {
         return true;
     }
     
+    // Every task's lowest free stack (not part of STATUS: see printTaskStacks())
+    if (_inputString == "STACKS") {
+        printTaskStacks();
+        updateSerialActivity();
+        return true;
+    }
+
     if (_inputString.startsWith("PLAY_ODE")) {
         // Enters cal mode and drives the AZ motor: refused like MV_AZ (hard stop, then safe mode)
         if (!refuseIfHardStop("PLAY_ODE")) {
@@ -633,6 +641,7 @@ void SerialManager::printStatusInfo() {
         if (!_wifiManager->wifiDisabled.load()) {
             Serial.println("IP Address: " + String(_wifiManager->ip_addr));
         }
+        Serial.println("MAC Address: " + String(_wifiManager->getMacAddress()));   // also with WiFi disabled
         if (_wifiManager->isApActive()) {
             Serial.println("Hotspot SSID: " + String(_wifiManager->getApSsid()));
         }
@@ -685,6 +694,82 @@ void SerialManager::printStatusInfo() {
     }
     
     Serial.println("===============================================");
+}
+
+// STACKS: each task's lowest free stack since boot and its stack size, tightest first.
+// A command of its own, not part of STATUS: uxTaskGetSystemState() takes the kernel
+// lock (interrupts off on this core) while it scans every stack for its high-water
+// mark, an estimated 2-3 ms, and the list is about 25 lines.
+void SerialManager::printTaskStacks() {
+    UBaseType_t capacity = uxTaskGetNumberOfTasks() + 4;   // room for tasks created meanwhile
+    // On the heap: the serial task's own stack is 4084 bytes
+    TaskStatus_t* tasks = (TaskStatus_t*)malloc(capacity * sizeof(TaskStatus_t));
+    uint32_t* sizes = (uint32_t*)malloc(capacity * sizeof(uint32_t));
+    if (tasks == nullptr || sizes == nullptr) {
+        free(tasks);
+        free(sizes);
+        Serial.println("Task Stacks: not enough memory for the task list");
+        return;
+    }
+
+    uint32_t t0 = micros();
+    UBaseType_t count = uxTaskGetSystemState(tasks, capacity, nullptr);
+    uint32_t tookUs = micros() - t0;
+    if (count == 0) {   // the array was too small (tasks created in between)
+        free(tasks);
+        free(sizes);
+        Serial.println("Task Stacks: the task list changed while it was read - try again");
+        return;
+    }
+
+    // Stack sizes straight after the snapshot. Every task stack here is a heap block
+    // (the idle and timer tasks' too), so its allocated size is the stack size; the
+    // TaskStatus_t of this port has no end-of-stack field. heap_caps_get_allocated_size()
+    // asserts on a pointer that is not a live heap block (heap poisoning is on), so a
+    // task that is already deleted (eDeleted: the idle task may free its stack at any
+    // moment) gets no size. The firmware's own tasks never exit.
+    for (UBaseType_t i = 0; i < count; i++) {
+        bool live = (tasks[i].eCurrentState != eDeleted && tasks[i].pxStackBase != nullptr);
+        sizes[i] = live ? (uint32_t)heap_caps_get_allocated_size(tasks[i].pxStackBase) : 0;
+    }
+
+    // Lowest free first (insertion sort, both arrays together)
+    for (UBaseType_t i = 1; i < count; i++) {
+        TaskStatus_t task = tasks[i];
+        uint32_t size = sizes[i];
+        UBaseType_t j = i;
+        while (j > 0 && tasks[j - 1].usStackHighWaterMark > task.usStackHighWaterMark) {
+            tasks[j] = tasks[j - 1];
+            sizes[j] = sizes[j - 1];
+            j--;
+        }
+        tasks[j] = task;
+        sizes[j] = size;
+    }
+
+    char line[96];
+    snprintf(line, sizeof(line), "Task Stacks: %u tasks, lowest free / size in bytes (list took %lu us)",
+             (unsigned)count, (unsigned long)tookUs);
+    Serial.println(line);
+    for (UBaseType_t i = 0; i < count; i++) {
+        char size[12];
+        if (sizes[i] != 0) snprintf(size, sizeof(size), "%lu", (unsigned long)sizes[i]);
+        else snprintf(size, sizeof(size), "?");
+        char core[8];
+        if (tasks[i].xCoreID == tskNO_AFFINITY) snprintf(core, sizeof(core), "any");
+        else snprintf(core, sizeof(core), "%d", (int)tasks[i].xCoreID);
+        // usStackHighWaterMark is in bytes on this port (StackType_t is uint8_t). Names
+        // are at most 15 characters (configMAX_TASK_NAME_LEN 16); the pointer is only
+        // valid while the task exists, so the length is bounded anyway.
+        snprintf(line, sizeof(line), "  %-15.15s %6lu / %-6s prio %u core %s",
+                 tasks[i].pcTaskName != nullptr ? tasks[i].pcTaskName : "?",
+                 (unsigned long)tasks[i].usStackHighWaterMark, size,
+                 (unsigned)tasks[i].uxCurrentPriority, core);
+        Serial.println(line);
+    }
+
+    free(tasks);
+    free(sizes);
 }
 
 void SerialManager::updateSerialActivity() {

@@ -37,7 +37,7 @@
 #endif
 
 // Firmware version
-const char* FIRMWARE_VERSION = "2.4.0";
+const char* FIRMWARE_VERSION = "2.4.1";
  
 // I2C pins/clock/timeout are defined in MotorSensorController (motor_controller.h)
 const int _SERIAL_BAUD = 19200;
@@ -150,10 +150,17 @@ void setup() {
   serialManager.setWeatherPoller(&weatherPoller);
   logger.info("Wind safety integration enabled");
 
+  // Task stack sizes (bytes) are the peak use measured with serial STACKS (dashboard
+  // open, a weather poll, STOP through the lane, a page-file upload, an active
+  // Stellarium poll, a rotctl client) plus a margin.
+  // The heap rounds each stack up to a size step (128 bytes for blocks of 2048..4095,
+  // 256 for 4096..8191, 512 for 8192..16383) after adding 12 bytes of its own, so each
+  // size is a multiple of the step minus 12 (4084, 5108, 6132, 8180) and wastes
+  // nothing. STACKS shows the result (lowest free / size).
   xTaskCreatePinnedToCore(
     HandleWebRequests
     ,  "Web Server Task"
-    ,  10240  // Reduced from 16KB — measured peak use about 3.5 KB (page loads and OTA firmware upload)
+    ,  8180  // peak 4360 (page loads, page-file upload); was 10240, 16 KB before that
     ,  NULL
     ,  1  // Priority (lower than LWIP tasks)
     ,  NULL
@@ -163,7 +170,7 @@ void setup() {
   xTaskCreatePinnedToCore(
     ReadPowerSensor
     ,  "Read Power Sensor"
-    ,  4096  // 2048 was tight for I2C mutex + Adafruit lib + averaging
+    ,  4084  // peak 1696; 2048 was tight for I2C mutex + Adafruit lib + averaging
     ,  NULL
     ,  1  // Priority
     ,  NULL
@@ -172,7 +179,7 @@ void setup() {
   xTaskCreatePinnedToCore(
     ReadWiFi
     ,  "Read WiFi Input" // A name just for humans
-    ,  8192        // The stack size can be checked by calling `uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);`
+    ,  4084        // peak 2088, measured with a rotctl client connected
     ,  NULL // Task parameter which can modify the task behavior. This must be passed as pointer to void.
     ,  1  // Priority
     ,  NULL // Task handle is not used here - simply pass NULL
@@ -181,7 +188,7 @@ void setup() {
   xTaskCreatePinnedToCore(
     PollStellarium
     ,  "Read Stellarium API" // A name just for humans
-    ,  4096        // The stack size can be checked by calling `uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);`
+    ,  5108        // peak 2608 with an active Stellarium poll
     ,  NULL // Task parameter which can modify the task behavior. This must be passed as pointer to void.
     ,  1  // Priority
     ,  NULL // Task handle is not used here - simply pass NULL
@@ -190,7 +197,7 @@ void setup() {
   xTaskCreatePinnedToCore(
     PollWeather
     ,  "Poll Weather API" // A name just for humans
-    ,  8192        // The stack size can be checked by calling `uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);`
+    ,  8180        // peak 4744 (a weather poll: HTTP fetch and JSON stream parse)
     ,  NULL // Task parameter which can modify the task behavior. This must be passed as pointer to void.
     ,  1  // Priority
     ,  NULL // Task handle is not used here - simply pass NULL
@@ -199,7 +206,7 @@ void setup() {
   xTaskCreatePinnedToCore(
     ProcessSerial
     ,  "Process Serial Input" // A name just for humans
-    ,  4096        // The stack size can be checked by calling `uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);`
+    ,  4084        // peak 2160
     ,  NULL // Task parameter which can modify the task behavior. This must be passed as pointer to void.
     ,  1  // Priority
     ,  NULL // Task handle is not used here - simply pass NULL
@@ -208,7 +215,7 @@ void setup() {
   xTaskCreatePinnedToCore(
     SafetyMonitor
     ,  "Safety Monitor"
-    ,  4096  // 2048 was too tight for String ops + mutex + logger calls
+    ,  4084  // peak 1256, fault paths not measured; 2048 was too tight for String ops + mutex + logger calls
     ,  NULL
     ,  2  // Max priority to safety monitor thread
     ,  NULL
@@ -217,7 +224,7 @@ void setup() {
   xTaskCreatePinnedToCore(
     ControlMotors
     ,  "Read ADC and Control motors" // A name just for humans
-    ,  8192        // The stack size can be checked by calling `uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);`
+    ,  6132        // peak 1656; I2C bus recovery and flash-save paths not measured (hence the margin)
     ,  NULL // Task parameter which can modify the task behavior. This must be passed as pointer to void.
     ,  2  // Priority
     ,  NULL // Task handle is not used here - simply pass NULL
